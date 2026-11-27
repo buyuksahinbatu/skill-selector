@@ -1,6 +1,6 @@
 {
   "name": "skill-selector",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Finds the right skill among hundreds: indexes every installed skill, suggests the best match for each task, loads only that one.",
   "author": {
     "name": "Batu"

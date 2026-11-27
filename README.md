@@ -44,7 +44,7 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 ## How it behaves
 
 - **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them.
-- **Each prompt:** suggests up to three skills only on a strong match, meaning words in the prompt that are rare among your skills. Ordinary words like *fix*, *test* or *page* never trigger it.
+- **Each prompt:** suggests up to three skills on a strong match, using rare terms or a full skill name. For a moderate match, it shows up to three candidate names and paths to confirm with a search. Generic prompts usually stay quiet.
 - **Non-English prompts:** when a prompt has no strong match and looks non-English, the hook asks the model to run a search with English keywords first, and lists any skills that match the few recognisable words (product names, for example).
 - **Below 50 skills** the host's own list is complete, so the hooks stay silent.
 
@@ -70,6 +70,36 @@ python3 scripts/selector.py index
 
 ```json
 {"extra_roots": [], "exclude_sources": [], "hook_suggestions": true, "hook_reminders": true, "top": 3}
+```
+
+## Audit listing capacity
+
+```sh
+python3 skills/skill-selector/scripts/selector.py audit
+python3 skills/skill-selector/scripts/selector.py audit --json
+```
+
+For each host, `audit` counts skills in its user and plugin sources. Codex's
+inventory also includes shared `~/.agents/skills`. The report shows the UTF-8
+bytes in skill names and descriptions, plus a count and sample of duplicate
+names across those sources. JSON includes all duplicate names and their source
+labels. The inventory includes sources excluded from search.
+
+The estimate reserves space for skill names and uses the average description
+length to estimate how many descriptions fit. For Claude Code, the default
+estimates use 8,000 characters for a 200,000-token context and 40,000 characters
+for a 1,000,000-token context. Both use roughly 1% of the context at four characters
+per token, with each description capped at 1,536 characters for the estimate.
+The default Codex budget is about 8,000 characters. Each host gets a headline
+summary. JSON lists each budget assumption and fit count under the host's
+`estimates` and both summaries under `headlines`. The host's own warning is
+authoritative when it prints one.
+
+Set a single character budget for either host in `~/.skill-selector/config.json`.
+A Claude Code override replaces both context-based estimates.
+
+```json
+{"listing_budget_chars": {"claude": 16000, "codex": 8000}}
 ```
 
 ## Security and privacy
