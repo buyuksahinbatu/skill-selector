@@ -225,6 +225,21 @@ class HardeningTests(SelectorCase):
             with self.subTest(prompt=prompt):
                 self.assertFalse(self.s.is_non_english(index, prompt))
 
+    def test_single_or_repeated_function_word_is_not_language_evidence(self):
+        generate_corpus(self.root, n=300)
+        index = self.s.build_index(self.env)
+        for prompt in ("update les paul guitar page layout", "add le creuset product card",
+                       "compare le creuset pots versus Le Creuset pans"):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(self.s.is_non_english(index, prompt))
+
+    def test_language_detection_handles_unassigned_and_surrogate_code_points(self):
+        index = self.s.build_index(self.env)
+        for character in ("\u0378", "\ud800"):
+            with self.subTest(character=character):
+                self.assertFalse(self.s.is_non_english(index, character))
+                self.assertTrue(self.s.is_non_english(index, "生成" + character + "报告"))
+
     def test_session_start_silent_below_threshold(self):
         generate_corpus(self.root, n=49)
         self.assertIsNone(self.s.hook_session_start(self.env, {}))

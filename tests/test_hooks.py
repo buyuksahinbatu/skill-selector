@@ -170,12 +170,16 @@ class HookTests(SelectorCase):
             if skill["name"].startswith("quartz-"):
                 skill["path"] = "/" + "nested/" * 16 + skill["name"] + "/SKILL.md"
         self.assertTrue(self.s.save_index(self.env, index))
-        path = "/" + "nested/" * 30 + "selector.py"
-        with patch.object(self.s, "_raw_script_path", return_value=path):
-            context = self.s.hook_user_prompt(self.env, {"prompt": "quartz ölçüm çıktılarını tabloda birleştir"})
-        self.assertIn(path, context)
-        self.assertIn("1. quartz-", context)
-        self.assertLessEqual(len(context), self.s.SUGGEST_MAX_CHARS)
+        payload = {"prompt": "quartz ölçüm çıktılarını tabloda birleştir"}
+        previews = []
+        for path in ("/selector.py", "/" + "nested/" * 43 + "selector.py"):
+            with self.subTest(path=path), patch.object(self.s, "_raw_script_path", return_value=path):
+                context = self.s.hook_user_prompt(self.env, payload)
+                previews.append(context.splitlines()[1:])
+                self.assertIn(path, context)
+                self.assertIn("1. quartz-", context)
+                self.assertLessEqual(self.s._length_without_script_path(context), self.s.SUGGEST_MAX_CHARS)
+        self.assertEqual(previews[0], previews[1])
 
     def test_reminder_mentions_follow_ups(self):
         self.prepare(300)
@@ -245,12 +249,19 @@ class HookTests(SelectorCase):
     def test_short_non_english_tasks_get_reminders_but_greetings_stay_silent(self):
         self.prepare(300)
         for prompt in ("dosyayı biçimlendir", "Merhaba, dosyayı biçimlendir", "生成报告",
-                       "corrige el error", "CORRIGE EL ERROR", "ouvre le formulaire", "ajusta una tabla"):
+                       "corrige el error del sitio", "CORRIGE EL ERROR DEL SITIO",
+                       "ouvre le formulaire dans chrome", "ajusta una de las tablas"):
             with self.subTest(prompt=prompt):
                 context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
                 self.assertIn("Before any other tool call", context)
                 self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
         for prompt in ("Merhaba!", "Sağ olun.", "Teşekkür ederim, sorun kayboluyor."):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(self.s.hook_user_prompt(self.env, {"prompt": prompt}))
+
+    def test_single_function_word_in_short_ascii_prompt_stays_silent(self):
+        self.prepare(300)
+        for prompt in ("corrige el error", "CORRIGE EL ERROR", "ouvre le formulaire", "ajusta una tabla"):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(self.s.hook_user_prompt(self.env, {"prompt": prompt}))
 

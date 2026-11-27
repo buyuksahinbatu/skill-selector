@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 from helpers import SelectorCase, write_skill
 
@@ -23,6 +24,19 @@ class DoctorTests(SelectorCase):
         for host in (".claude", ".agents"):
             write_skill(self.home / host / "skills", "dup", host)
         self.assertEqual(self.report()["duplicates"], [{"name": "dup", "sources": ["claude-user", "agents-user"]}])
+
+    def test_cli_json_cleans_duplicate_names_and_sources(self):
+        for host in (".claude", ".agents"):
+            write_skill(self.home / host / "skills", "dup", host)
+        index = self.s.build_index(self.env)
+        for skill in index["skills"]:
+            skill["name"] = "dup\x00\u200b"
+            skill["source"] += "\x1b\u200b"
+        with patch.object(self.s, "build_index", return_value=index):
+            code, output = self.cli("doctor", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["duplicates"],
+                         [{"name": "dup", "sources": ["agents-user", "claude-user"]}])
 
     def test_empty_descriptions_and_problems_listed(self):
         path = write_skill(self.root, "plain", "", raw_frontmatter="text") / "SKILL.md"
