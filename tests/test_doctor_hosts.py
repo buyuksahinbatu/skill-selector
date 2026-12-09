@@ -15,8 +15,8 @@ class DoctorHostTests(SelectorCase):
         self.assertEqual(code, 0)
         lines = text.splitlines()
         start = lines.index("Hosts:")
-        self.assertEqual(len(lines) - start, 4, text)
-        return dict(line.strip().split(": ", 1) for line in lines[start + 1:])
+        # Round 5: lines about switches that silence hints may follow the three host lines.
+        return dict(line.strip().split(": ", 1) for line in lines[start + 1:start + 4])
 
     def claude(self, plugins=None, settings=None):
         folder = self.home / ".claude/plugins"
@@ -87,7 +87,9 @@ class DoctorHostTests(SelectorCase):
                                                 "hooks still need review in Codex")
         self.codex(table + '\n[hooks.state."skill-selector@skill-selector:hooks/claude-codex-hooks.json"]\n'
                    'trusted_hash = "abc"\n')
-        self.assertEqual(self.hosts()["Codex"], "present; skill-selector installed, enabled; hooks trusted")
+        self.assertEqual(self.hosts()["Codex"],
+                         "present; skill-selector installed, enabled; "
+                         "hook trust recorded (Codex asks again after a plugin update)")
         self.codex('[plugins."skill-selector@skill-selector"]\nenabled = false\n[other]\nenabled = true\n')
         self.assertEqual(self.hosts()["Codex"], "present; skill-selector installed, disabled; "
                                                 "hooks still need review in Codex")

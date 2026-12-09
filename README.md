@@ -38,7 +38,7 @@ codex plugin marketplace add <repo>
 codex plugin add skill-selector@skill-selector
 ```
 
-Codex runs plugin hooks only after you trust them. The next time you open Codex it shows **Hooks need review**: choose **Review hooks** and trust the two `skill-selector` hooks (session start and prompt submit). Until then the skill still works when you call it (`$skill-selector`), but nothing is suggested automatically.
+Codex runs plugin hooks only after you trust them. The next time you open Codex it shows **Hooks need review**: choose **Review hooks** and trust the two `skill-selector` hooks (session start and prompt submit). Until then the skill still works when you call it (`$skill-selector`), but nothing is suggested automatically. Codex asks for this review again after each plugin update.
 
 `<repo>` is `buyuksahinbatu/skill-selector` (or the path of a local clone).
 
@@ -49,7 +49,7 @@ git clone https://github.com/buyuksahinbatu/skill-selector
 agy plugin install <path of the clone>
 ```
 
-Hooks run from the installed copy.
+`agy plugin install` copies the folder into `~/.gemini/config/plugins/skill-selector`; hooks run from that copy, so run the command again after you update the clone.
 
 **Claude app** (claude.ai and Claude Desktop)
 
@@ -59,9 +59,9 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 
 ## How it behaves
 
-- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so only new or changed skills are read again.
-- **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. Generic prompts usually stay quiet.
-- **Cleaning:** before matching, the hook removes links (`http://`, `https://`), file paths (a word that starts with `/`, `~/` or `./` and contains another `/`) and paste placeholders such as `[Pasted text #1 +40 lines]`. If nothing is left, it stays silent. Prompts that start with `/`, `$`, `<` or `!` (commands, shell escapes, tag-wrapped agent messages) are ignored.
+- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so unchanged skills are not parsed again.
+- **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. A prompt of one or two words is matched by skill name only, in any language. Generic prompts usually stay quiet.
+- **Cleaning:** before matching, the hook removes links (`http://`, `https://`), file paths (a word that starts with `/`, `~/` or `./` and contains another `/`) and paste placeholders such as `[Pasted text #1 +40 lines]`. If nothing is left, it stays silent. Prompts that start with `/`, `$`, `<` or `!` (commands, shell escapes, tag-wrapped agent messages) are ignored; a prompt that opens with a file path is not taken for a command.
 - **Search-first reminder:** for a non-English prompt, the hook asks the model to run a search with English keywords first. A reminder that is withheld prints nothing.
 - **Once per session:** each skill is suggested at most once per session. The search-first reminder is sent at most `reminder_limit` times per session (default 1). After the first prompt of a session, it is sent only for prompts of 8 words or more. A session start with source `clear` or `compact` resets this, because the earlier hints are gone from the model's context.
 - **Antigravity:** the hook acts only at the start of a user turn, not on every model call within it.
@@ -69,7 +69,7 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 
 Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): 4.3% of follow-up prompts got a hint, down from 34% in 0.1.0.
 
-Turn suggestions off with `SKILL_SELECTOR_HOOK=off`, or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn the non-English reminder off with `"hook_reminders": false`. Headless or scripted runs can set `SKILL_SELECTOR_HOOK=off` to silence per-prompt hints.
+Turn all per-prompt hints off, the reminder included, with `SKILL_SELECTOR_HOOK=off` or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn only the non-English reminder off with `"hook_reminders": false`. Headless or scripted runs can set `SKILL_SELECTOR_HOOK=off` to silence per-prompt hints.
 
 ## Commands
 
@@ -83,10 +83,10 @@ python3 scripts/selector.py doctor
 python3 scripts/selector.py index
 ```
 
-- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON. `--host HOST` (`claude`, `codex` or `antigravity`) shows a skill installed in several hosts once, as the copy that belongs to that host.
+- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON. When copies of a skill differ between hosts, `--host HOST` (`claude`, `codex` or `antigravity`) shows the copy that belongs to that host. Identical copies are stored once.
 - `show` prints a skill's base directory and full instructions; `--source LABEL` picks among same-name copies.
-- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read. It ends with a `Hosts:` section: for Claude Code, Codex and Antigravity, whether the host is present, whether the skill-selector plugin is installed and enabled there, and anything that silences it (for example `SKILL_SELECTOR_HOOK=off`).
-- `index` rebuilds the index after you install or remove skills (it also rebuilds itself after 24 hours).
+- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read. It ends with a `Hosts:` section: for Claude Code, Codex and Antigravity, whether the host is present, and whether the skill-selector plugin is installed and enabled there. Below that it lists each switch that silences hints right now (`SKILL_SELECTOR_HOOK=off`, `hook_suggestions` or `hook_reminders` set to false, fewer than 50 skills).
+- `index` rebuilds the index after you install or remove skills (it also rebuilds itself after 24 hours). `index --full` reads every skill again instead of reusing unchanged ones.
 
 `~/.skill-selector/config.json` (optional):
 

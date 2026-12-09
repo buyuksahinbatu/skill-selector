@@ -9,7 +9,6 @@ from test_hooks import SUGGESTION_PREFIX, TURKISH_PROMPT
 from test_sessions import EIGHT_WORDS, SEVEN_WORDS
 
 REMINDER = "[skill-selector] Before any other tool call"
-MATCH_HEADER = "Matches from the few recognisable words"
 PAIR = (("zephyr-alpha", "zephyr alpha ledger tool"), ("zephyr-beta", "zephyr beta ledger tool"))
 
 
@@ -97,13 +96,15 @@ class PromptPolicyTests(SelectorCase):
 
     def test_skip_check_runs_before_cleaning(self):
         self.prepare(PAIR)
-        self.assertIsNone(self.ask("/Users/zed/notes/a.md use zephyr alpha now", session="order"))
+        # Round 5: "/" starts a command only when the first word has no second "/".
+        self.assertIsNone(self.ask("/notes use zephyr alpha now", session="order"))
         self.assertEqual(self.sessions(), [])
-        prompts = ("~/notes/a.md use zephyr alpha now", "https://x.io/a use zephyr alpha now")
+        prompts = ("/Users/zed/notes/a.md use zephyr alpha now", "~/notes/a.md use zephyr alpha now",
+                   "https://x.io/a use zephyr alpha now")
         for n, prompt in enumerate(prompts):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.names(self.ask(prompt, session="order-%d" % n)), ["zephyr-alpha"])
-        self.assertEqual([json.loads(p.read_text())["turns"] for p in self.sessions()], [1, 1])
+        self.assertEqual([json.loads(p.read_text())["turns"] for p in self.sessions()], [1, 1, 1])
 
     # 3. The named flag
 
@@ -133,7 +134,7 @@ class PromptPolicyTests(SelectorCase):
         self.assertEqual((result["name"], result["strong"], result["named"]), ("claude-api", True, False))
         context = self.ask(prompt, session="s1")
         self.assertTrue(context.startswith(REMINDER))
-        self.assertNotIn(MATCH_HEADER, context)
+        self.assertEqual(len(context.splitlines()), 1)
         self.assertNotIn("claude-api", context)
         self.assertIsNone(self.ask(prompt + " ve sonra kontrol et", session="s1"))
 
@@ -174,12 +175,3 @@ class PromptPolicyTests(SelectorCase):
         self.assertEqual(self.names(context), ["quartz-invoice-reconciler"])
         self.assertEqual(self.names(self.ask("zephyr ledger beta report")), ["zephyr-beta", "zephyr-alpha"])
 
-    def test_reminder_lines_list_named_results_only(self):
-        rows = [{"name": name, "named": named, "description": text, "path": "/p/%s/SKILL.md" % name}
-                for name, named, text in (("plain-match", False, "x"), ("named-match", True, "y"))]
-        printed = []
-        context = self.s._prompt_reminder(rows, printed=printed)
-        self.assertEqual(context.splitlines()[2:], ['1. named-match — "y" — /p/named-match/SKILL.md'])
-        self.assertEqual(printed, ["named-match"])
-        self.assertNotIn(MATCH_HEADER, self.s._prompt_reminder(rows[:1]))
-        self.assertNotIn(MATCH_HEADER, self.s._prompt_reminder(rows, shown={"named-match"}))

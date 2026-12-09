@@ -162,8 +162,8 @@ class HookTests(SelectorCase):
                 context = self.s.hook_user_prompt(self.env, {"prompt": TURKISH_PROMPT})
                 self.assertIn(path, context)
                 self.assertIn("This prompt is not in English", context)
-                # Rare-term matches are no longer listed under a non-English reminder.
-                self.assertNotIn("Matches from the few recognisable words", context)
+                # Round 5: the reminder is a single line; rare-term matches are never listed under it.
+                self.assertEqual(len(context.splitlines()), 1)
 
     def test_reminder_previews_fit_with_the_script_path(self):
         self.prepare_candidates()
@@ -173,15 +173,15 @@ class HookTests(SelectorCase):
                 skill["path"] = "/" + "nested/" * 16 + skill["name"] + "/SKILL.md"
         self.assertTrue(self.s.save_index(self.env, index))
         payload = {"prompt": "quartz ölçüm çıktılarını tabloda birleştir"}
-        previews = []
-        for path in ("/selector.py", "/" + "nested/" * 43 + "selector.py"):
+        # Round 5: the reminder has no match lines; it must stay one line within its cap at any install path.
+        for path in ("/selector.py", "/" + "nested/" * 43 + "selector.py", LONG_SCRIPT_PATH):
             with self.subTest(path=path), patch.object(self.s, "_raw_script_path", return_value=path):
                 context = self.s.hook_user_prompt(self.env, payload)
-                previews.append(context.splitlines()[1:])
+                self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
+                self.assertEqual(len(context.splitlines()), 1)
                 self.assertIn(path, context)
                 self.assertNotIn("quartz-", context)
-                self.assertLessEqual(self.s._length_without_script_path(context), self.s.SUGGEST_MAX_CHARS)
-        self.assertEqual(previews[0], previews[1])
+                self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
 
     def test_reminder_mentions_follow_ups(self):
         self.prepare(300)
@@ -208,7 +208,7 @@ class HookTests(SelectorCase):
         prompt = "bi skıntı var düzgün çalışsın lütfen hemen bak"
         context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
         self.assertIn("This prompt is not in English", context)
-        self.assertNotIn("Matches from the few recognisable words", context)
+        self.assertEqual(len(context.splitlines()), 1)
 
     def test_weak_list_keeps_product_names(self):
         generate_corpus(self.root, n=300)
@@ -223,7 +223,7 @@ class HookTests(SelectorCase):
         prompt = "bu işi bugün bitirip bana kısa bir özet gönderir misin lütfen"
         context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
         self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
-        self.assertNotIn("Matches from", context)
+        self.assertEqual(len(context.splitlines()), 1)
 
     def test_no_reminder_for_english_prompts(self):
         self.prepare(300)
@@ -251,14 +251,16 @@ class HookTests(SelectorCase):
 
     def test_short_non_english_tasks_get_reminders_but_greetings_stay_silent(self):
         self.prepare(300)
-        for prompt in ("dosyayı biçimlendir", "Merhaba, dosyayı biçimlendir", "生成报告",
+        for prompt in ("Merhaba, dosyayı biçimlendir",
                        "corrige el error del sitio", "CORRIGE EL ERROR DEL SITIO",
                        "ouvre le formulaire dans chrome", "ajusta una de las tablas"):
             with self.subTest(prompt=prompt):
                 context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
                 self.assertIn("Before any other tool call", context)
                 self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
-        for prompt in ("Merhaba!", "Sağ olun.", "Teşekkür ederim, sorun kayboluyor."):
+        # Round 5: prompts of one or two tokens only get a suggestion for a skill they name in full.
+        for prompt in ("dosyayı biçimlendir", "生成报告",
+                       "Merhaba!", "Sağ olun.", "Teşekkür ederim, sorun kayboluyor."):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(self.s.hook_user_prompt(self.env, {"prompt": prompt}))
 

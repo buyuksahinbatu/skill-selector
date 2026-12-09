@@ -11,7 +11,6 @@ from helpers import SelectorCase, write_skill
 from test_hooks import SUGGESTION_PREFIX, TURKISH_PROMPT
 
 REMINDER = "Before any other tool call"
-WEAK_HEADER = "Matches from the few recognisable words"
 SEVEN_WORDS = "bu işi bugün bitirip bana özet gönder"
 EIGHT_WORDS = "bu işi bugün bitirip bana kısa özet gönder"
 DAY = 86400
@@ -141,18 +140,16 @@ class SessionTests(SelectorCase):
         self.assertIsNone(self.ask("review quartz data files"))
         self.assertEqual(sorted(self.saved()["shown"]), ["quartz-meter", "quartz-monitor", "quartz-probe"])
 
-    def test_reminder_weak_lines_skip_shown_skills(self):
+    def test_unlimited_reminders_record_no_shown_names(self):
         write_skill(self.root, "zephyr-ledger-reconciler", "Reconcile Zephyr ledger exports")
         self.prepare()
         self.config(reminder_limit=0)
-        # Round 2: reminder lines list only results named in full, so this rare-word match never shows.
-        first = self.ask(TURKISH_PROMPT)
-        self.assertIn(REMINDER, first)
-        self.assertNotIn(WEAK_HEADER, first)
-        second = self.ask(TURKISH_PROMPT)
-        self.assertIn(REMINDER, second)
-        self.assertNotIn(WEAK_HEADER, second)
-        self.assertEqual(self.saved()["shown"], [])
+        # Round 5: the reminder is one line and names no skill, so nothing is added to "shown".
+        for _ in range(2):
+            reply = self.ask(TURKISH_PROMPT)
+            self.assertIn(REMINDER, reply)
+            self.assertEqual(len(reply.splitlines()), 1)
+        self.assertEqual((self.saved()["reminders"], self.saved()["shown"]), (2, []))
 
     def test_shown_keeps_the_newest_200_names(self):
         self.prepare()

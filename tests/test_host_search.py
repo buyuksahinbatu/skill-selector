@@ -104,10 +104,10 @@ class HostSearchTests(SelectorCase):
                     self.assertIn(command, reminder)
                     self.assertIn("This prompt is not in English", reminder)
                     self.assertNotIn("zephyr-ledger-reconciler", reminder)
+                    # Round 5: the reminder is one line, so its own cap is the one that matters.
+                    self.assertEqual(len(reminder.splitlines()), 1)
                     length = self.s._length_without_script_path(reminder)
-                    self.assertLessEqual(length, self.s.SUGGEST_MAX_CHARS)
-                    head = reminder.split("\nMatches from")[0]
-                    self.assertLessEqual(self.s._length_without_script_path(head), self.s.REMINDER_MAX_CHARS)
+                    self.assertLessEqual(length, self.s.REMINDER_MAX_CHARS)
 
     def test_hints_without_host_are_unchanged(self):
         generate_corpus(self.root, n=300)
