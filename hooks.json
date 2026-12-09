@@ -1,0 +1,18 @@
+{
+  "skill-selector": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 skills/skill-selector/scripts/selector.py hook session-start --host antigravity",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 skills/skill-selector/scripts/selector.py hook user-prompt --host antigravity",
+        "timeout": 3
+      }
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Skill Selector hero</title>
+<style>
+:root{--bg:#111827;--row:#475569;--sky:#38BDF8;--fg:#F8FAFC;--mut:#94A3B8}
+html.light{--bg:#F8FAFC;--row:#CBD5E1;--fg:#0F172A;--mut:#475569}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:1600px;height:800px;overflow:hidden;background:var(--bg)}
+body{position:relative;font-family:-apple-system,"SF Pro Display",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.abs{position:absolute}
+#icon{left:96px;top:180px;width:72px;height:72px}
+h1{left:96px;top:288px;width:624px;font-size:76px;line-height:1.05;font-weight:650;letter-spacing:-0.02em;color:var(--fg);white-space:nowrap}
+.tag{left:96px;top:396px;max-width:560px;font-size:30px;line-height:1.35;font-weight:400;color:var(--mut)}
+.hosts{left:96px;top:0;font-size:22px;line-height:22px;font-weight:500;letter-spacing:0.01em;color:var(--mut);white-space:pre}
+.pill{left:880px;height:22px;border-radius:11px;background:var(--row)}
+.sel{left:832px;width:672px;height:38px;border-radius:19px;background:var(--sky)}
+.dot{left:19px;top:10px;width:18px;height:18px;border-radius:50%;background:#fff}
+</style></head><body>
+<img id="icon" class="abs" src="icon.png" alt="">
+<h1 class="abs">Skill Selector</h1>
+<p class="abs tag">Find the right skill<br>when you have hundreds installed.</p>
+<div class="abs hosts" id="hosts">Claude Code  ·  Codex  ·  Antigravity</div>
+<script>
+if(new URLSearchParams(location.search).get('theme')==='light')document.documentElement.classList.add('light');
+const w=[.78,.92,.66,1,.84,null,.72,.96,.6,.88,.74,.94,.68],o=[.3,.45,.65,.85,1,1,1,.85,.65,.45,.3,.2,.12];
+const top0=(800-13*44)/2;
+w.forEach((v,i)=>{const d=document.createElement('div');d.className='abs';const t=top0+44*i;
+ if(v===null){d.classList.add('sel');d.style.top=(t+3)+'px';const k=document.createElement('div');k.className='abs dot';d.appendChild(k)}
+ else{d.classList.add('pill');d.style.top=(t+11)+'px';d.style.width=(624*v)+'px';d.style.opacity=o[i]}
+ document.body.appendChild(d)});
+const h=document.getElementById('hosts'),p=document.createElement('span');
+p.style.cssText='display:inline-block;width:0;height:0';h.prepend(p);
+h.style.top=(704-p.getBoundingClientRect().bottom)+'px';
+</script></body></html>

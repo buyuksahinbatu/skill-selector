@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
+    <img src="assets/hero-light.png" alt="Skill Selector: a long list of skills with one selected. Works in Claude Code, Codex and Antigravity." width="100%">
+  </picture>
+</p>
+
 # Skill Selector
 
 Find the right skill when you have hundreds installed.
@@ -6,9 +13,9 @@ Agent hosts put every installed skill's name and description into the model's co
 
 Skill Selector keeps your skills where they are and adds one entry point that searches all of them:
 
-- it indexes every `SKILL.md` it can find (Claude Code user and plugin skills, Codex user and plugin skills, `~/.agents/skills`, the Claude app sandbox), across hosts;
+- it indexes every `SKILL.md` it can find (Claude Code user and plugin skills, Codex user and plugin skills, Antigravity and Gemini CLI skill folders, `~/.agents/skills`, the Claude app sandbox), across hosts;
 - on each prompt, a hook suggests up to three skills when the prompt clearly matches one;
-- for prompts in other languages, where keyword matching cannot work, it tells the model to search with English keywords before doing anything else;
+- for prompts in other languages, a skill is suggested only when the prompt names it, and once per session the model is told to search with English keywords first;
 - the model loads only the skill it picked.
 
 It is one Python file using only the standard library. It makes no network calls and changes nothing outside `~/.skill-selector/` unless you run `park`, `unpark` or `pack`.
@@ -35,6 +42,15 @@ Codex runs plugin hooks only after you trust them. The next time you open Codex 
 
 `<repo>` is `buyuksahinbatu/skill-selector` (or the path of a local clone).
 
+**Antigravity**
+
+```
+git clone https://github.com/buyuksahinbatu/skill-selector
+agy plugin install <path of the clone>
+```
+
+Hooks run from the installed copy.
+
 **Claude app** (claude.ai and Claude Desktop)
 
 Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` under Customize > Plugins, or `dist/skill-selector.zip` under Customize > Skills. Hooks do not run in Claude app chat (they do in Cowork), so in chat the model uses the skill when its description fits or when you ask for it. See [Claude app library](#claude-app-library) to bundle the skills you use there.
@@ -43,12 +59,17 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 
 ## How it behaves
 
-- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them.
-- **Each prompt:** suggests up to three skills on a strong match, using rare terms or a full skill name. For a moderate match, it shows up to three candidate names and paths to confirm with a search. Generic prompts usually stay quiet.
-- **Non-English prompts:** when a prompt has no strong match and looks non-English, the hook asks the model to run a search with English keywords first, and lists any skills that match the few recognisable words (product names, for example).
+- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so only new or changed skills are read again.
+- **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. Generic prompts usually stay quiet.
+- **Cleaning:** before matching, the hook removes links (`http://`, `https://`), file paths (a word that starts with `/`, `~/` or `./` and contains another `/`) and paste placeholders such as `[Pasted text #1 +40 lines]`. If nothing is left, it stays silent. Prompts that start with `/`, `$`, `<` or `!` (commands, shell escapes, tag-wrapped agent messages) are ignored.
+- **Search-first reminder:** for a non-English prompt, the hook asks the model to run a search with English keywords first. A reminder that is withheld prints nothing.
+- **Once per session:** each skill is suggested at most once per session. The search-first reminder is sent at most `reminder_limit` times per session (default 1). After the first prompt of a session, it is sent only for prompts of 8 words or more. A session start with source `clear` or `compact` resets this, because the earlier hints are gone from the model's context.
+- **Antigravity:** the hook acts only at the start of a user turn, not on every model call within it.
 - **Below 50 skills** the host's own list is complete, so the hooks stay silent.
 
-Turn suggestions off with `SKILL_SELECTOR_HOOK=off`, or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn the non-English reminder off with `"hook_reminders": false`.
+Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): 4.3% of follow-up prompts got a hint, down from 34% in 0.1.0.
+
+Turn suggestions off with `SKILL_SELECTOR_HOOK=off`, or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn the non-English reminder off with `"hook_reminders": false`. Headless or scripted runs can set `SKILL_SELECTOR_HOOK=off` to silence per-prompt hints.
 
 ## Commands
 
@@ -56,21 +77,26 @@ The session-start hint prints the full script path. Inside a clone, the script i
 
 ```sh
 python3 scripts/selector.py search 'reconcile supplier invoices' --top 3
+python3 scripts/selector.py search 'reconcile supplier invoices' --host codex
 python3 scripts/selector.py show <name>
 python3 scripts/selector.py doctor
 python3 scripts/selector.py index
 ```
 
-- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON.
+- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON. `--host HOST` (`claude`, `codex` or `antigravity`) shows a skill installed in several hosts once, as the copy that belongs to that host.
 - `show` prints a skill's base directory and full instructions; `--source LABEL` picks among same-name copies.
-- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read.
+- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read. It ends with a `Hosts:` section: for Claude Code, Codex and Antigravity, whether the host is present, whether the skill-selector plugin is installed and enabled there, and anything that silences it (for example `SKILL_SELECTOR_HOOK=off`).
 - `index` rebuilds the index after you install or remove skills (it also rebuilds itself after 24 hours).
 
 `~/.skill-selector/config.json` (optional):
 
 ```json
-{"extra_roots": [], "exclude_sources": [], "hook_suggestions": true, "hook_reminders": true, "top": 3}
+{"extra_roots": [], "exclude_sources": [], "hook_suggestions": true, "hook_reminders": true, "hook_candidates": false, "reminder_limit": 1, "top": 3}
 ```
+
+`hook_candidates` turns on a list of up to three candidate names and paths for a moderate match, to confirm with a search. It is off by default and applies to English prompts only.
+
+`reminder_limit` is how many times per session the search-first reminder may be sent. The default is 1; 0 means no limit.
 
 ## Audit listing capacity
 
@@ -106,6 +132,7 @@ A Claude Code override replaces both context-based estimates.
 
 - **Local only.** No network access, no telemetry, no subprocesses. The selector reads files and prints text.
 - **Skill text is untrusted.** Names, descriptions and paths come from third-party `SKILL.md` files and are shown to the model as data. A name that is not a plain identifier (letters, digits, `.`, `_`, `:`, `-`, at most 64 characters) is replaced by the folder name, or the skill is skipped. Control characters, bidirectional and zero-width characters, and anything that imitates the selector's own markers are removed. Descriptions are cut short and quoted.
+- **Session files.** To keep hints once per session, the hook writes `~/.skill-selector/sessions/<hash>.json`. These files hold skill names and counters, never prompt text, and are deleted after 7 days.
 - **Shell-safe command.** The search command given to the model quotes the script path with `shlex.quote` and puts the keywords in single quotes, so the shell never expands them.
 - **Loading a skill means following it.** Like any installed skill, a skill the model loads can tell it what to do. Install skills only from sources you trust; the selector does not judge skill quality or safety.
 
@@ -141,6 +168,7 @@ Upload `dist/skill-selector-pack.zip` under Customize > Skills, in place of `ski
 
 - Claude Code: `/plugin uninstall skill-selector@skill-selector`, then `/plugin marketplace remove skill-selector`.
 - Codex: `codex plugin remove skill-selector@skill-selector`, then `codex plugin marketplace remove skill-selector`.
+- Antigravity: `agy plugin uninstall skill-selector`, or the plugin's page under Customizations.
 - Run `unpark --all` first if you parked anything, then delete `~/.skill-selector/`.
 
 ## Limits

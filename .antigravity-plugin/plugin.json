@@ -1,0 +1,17 @@
+{
+  "name": "skill-selector",
+  "displayName": "Skill Selector",
+  "version": "0.3.0",
+  "description": "Finds the right skill among hundreds: indexes every installed skill, suggests the best match for each task, loads only that one.",
+  "logo": "assets/icon.png",
+  "suggestedPrompts": [
+    "Find the right skill for this task.",
+    "Which installed skill fits this?",
+    "Search my skills for invoice reconciliation."
+  ],
+  "author": {
+    "name": "Batu"
+  },
+  "homepage": "https://github.com/buyuksahinbatu/skill-selector",
+  "repository": "https://github.com/buyuksahinbatu/skill-selector"
+}

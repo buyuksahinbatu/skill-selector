@@ -5,6 +5,7 @@ from collections import Counter, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -67,6 +68,8 @@ def _undouble(t):
     return t[:-1] if len(t) > 2 and t[-1] == t[-2] and t[-1] not in "lsz" else t
 
 
+# A build stems close to a million words but only a few tens of thousands of distinct ones.
+@lru_cache(maxsize=65536)
 def stem(t):
     if len(t) > 5 and t.endswith("ing"):
         t = _undouble(t[:-3])
@@ -88,7 +91,7 @@ def tokenize(text):
     return [stem(t) for t in re.findall(r"[^\W_]+", text) if len(t) >= 2 and t not in STOPWORDS]
 
 
-INDEX_VERSION = 5
+INDEX_VERSION = 7
 INDEX_MAX_AGE_S = 86400
 SKILL_MAX_BYTES = 1024 * 1024
 NAME_DISPLAY_CHARS = 64
@@ -98,8 +101,10 @@ BODY_CHARS = 2000
 MAX_DEPTH = 4
 WEIGHTS = {"name": 3, "description": 2, "body": 1}
 DEFAULT_CONFIG = {"extra_roots": [], "exclude_sources": [], "hook_suggestions": True,
-                  "hook_reminders": True, "top": 3, "listing_budget_chars": {}}
+                  "hook_reminders": True, "hook_candidates": False, "reminder_limit": 1, "top": 3,
+                  "listing_budget_chars": {}}
 SOURCE_PRIORITY = ["project", "claude-user", "claude-plugin", "codex-user", "agents-user",
+                   "antigravity-user", "antigravity-plugin", "gemini-user",
                    "codex-plugin", "sandbox", "library", "parked", "extra"]
 
 
@@ -145,12 +150,17 @@ def load_config(env):
             continue
         if isinstance(value, list) and not all(isinstance(v, str) for v in value):
             continue
-        if key == "top" and value < 1:
+        if (key == "top" and value < 1) or (key == "reminder_limit" and value < 0):
             continue
         config[key] = value
     return config
 
 
+HOSTS = ("claude", "codex", "antigravity")
+# Source families each host loads itself, in the order a host-aware search prefers them.
+HOST_SOURCES = {"claude": ("claude-user", "claude-plugin"),
+                "codex": ("codex-user", "codex-plugin", "agents-user"),
+                "antigravity": ("antigravity-user", "antigravity-plugin", "gemini-user")}
 PARKABLE_SOURCES = ("claude-user", "codex-user", "agents-user")
 # The reference Claude Code listing matches its user and plugin sources.
 HOST_LISTING_SOURCES = {"claude": {"claude-user", "claude-plugin"},
@@ -197,7 +207,54 @@ def iter_roots(env, *, respect_exclusions=True):
     roots.extend([("library", env.skill_dir / "library"), ("parked", env.state_dir / "parked")])
     roots.extend(("extra", env.cwd / p) for p in config["extra_roots"])
     excluded = config["exclude_sources"] if respect_exclusions else ()
-    return [(s, p) for s, p in roots if s not in excluded and s.split(":")[0] not in excluded and p.is_dir()]
+
+    def kept(source, path):
+        return source not in excluded and source.split(":")[0] not in excluded and path.is_dir()
+
+    roots = [(s, p) for s, p in roots if kept(s, p)]
+    # Antigravity links some of its folders to each other, so each real folder is indexed once.
+    # These roots come last so that copies shared with older sources keep their attribution.
+    seen = {os.path.realpath(path) for _, path in roots}
+    for source, path in _gemini_roots(env):
+        real = os.path.realpath(path)
+        if real not in seen and kept(source, path):
+            seen.add(real)
+            roots.append((source, path))
+    return roots
+
+
+GEMINI_PLUGIN_MANIFESTS = ("plugin.json", ".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json")
+
+
+def _gemini_plugins(env):
+    try:
+        folders = sorted(p for p in (env.home / ".gemini/config/plugins").iterdir()
+                         if not p.name.startswith(".") and p.is_dir())
+    except OSError:
+        return
+    for folder in folders:
+        manifest = next((folder / rel for rel in GEMINI_PLUGIN_MANIFESTS if (folder / rel).is_file()), None)
+        if manifest is not None:
+            yield folder, manifest
+
+
+def _gemini_plugin_enabled(settings, name, manifest):
+    entry = settings.get(name) if isinstance(settings, dict) else None
+    if isinstance(entry, dict):
+        return entry.get("enabled") is not False
+    # A manifest that does not parse (it may be JSONC) counts as enabled.
+    return manifest is None or _read_object(manifest).get("disabled") is not True
+
+
+def _gemini_roots(env):
+    gemini = env.home / ".gemini"
+    roots = [("antigravity-user", gemini / "config/skills")]
+    settings = _read_object(gemini / "config/config.json").get("plugins")
+    for folder, manifest in _gemini_plugins(env):
+        if _gemini_plugin_enabled(settings, folder.name, manifest):
+            roots.append(("antigravity-plugin:" + folder.name, folder / "skills"))
+    roots.append(("gemini-user", gemini / "skills"))
+    return roots
 
 
 def _check_deadline(deadline):
@@ -205,11 +262,14 @@ def _check_deadline(deadline):
         raise TimeoutError()
 
 
-def _read_skill(path, source, problems, *, include_selector=False):
+def _load_skill(path, source, problems, *, include_selector=False):
+    # Reads and checks one SKILL.md. Terms are added by _add_terms, only for entries the index keeps.
     try:
         if any(unicodedata.category(c) in UNSAFE_CATEGORIES for c in str(path) + str(path.resolve())):
             problems.append({"path": str(path), "reason": "unsafe-path"})
             return None
+        # Stat before reading: if the file changes in between, the next build sees a new stamp and rereads it.
+        stat = path.stat()
         with path.open("rb") as stream:
             raw = stream.read(SKILL_MAX_BYTES)
         try:
@@ -235,18 +295,61 @@ def _read_skill(path, source, problems, *, include_selector=False):
             problems.append({"path": str(path), "reason": "unsafe-name"})
             return None
         name = path.parent.name
-    if not include_selector and name == "skill-selector" and (path.parent / "scripts/selector.py").is_file():
+    if not include_selector and _is_selector_copy(name, path.parent):
         return None
     description = " ".join((meta.get("description", "") + " " + meta.get("when_to_use", "")).split())
-    name_tokens = tokenize(name)
-    desc_tokens = tokenize(description)
+    return {"name": name, "description": description, "path": str(path), "dir": str(path.parent),
+            "source": source, "hash": hashlib.sha256(raw).hexdigest(), "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size, "body": body[:BODY_CHARS]}
+
+
+def _is_selector_copy(name, directory):
+    return name == "skill-selector" and (directory / "scripts/selector.py").is_file()
+
+
+def _add_terms(skill):
+    name_tokens = tokenize(skill["name"])
+    desc_tokens = tokenize(skill["description"])
     tf = Counter()
-    for field, tokens in (("name", name_tokens), ("description", desc_tokens), ("body", tokenize(body[:BODY_CHARS]))):
+    fields = (("name", name_tokens), ("description", desc_tokens), ("body", tokenize(skill.pop("body"))))
+    for field, tokens in fields:
         for token, count in Counter(tokens).items():
             tf[token] += WEIGHTS[field] * count
-    return {"name": name, "description": description, "path": str(path), "dir": str(path.parent),
-            "source": source, "hash": hashlib.sha256(raw).hexdigest(), "tf": dict(tf), "dl": sum(tf.values()),
-            "nd_terms": sorted(set(name_tokens + desc_tokens)), "name_tokens": name_tokens}
+    skill.update(tf=dict(tf), dl=sum(tf.values()), nd_terms=sorted(set(name_tokens + desc_tokens)),
+                 name_tokens=name_tokens)
+    return skill
+
+
+def _read_skill(path, source, problems, *, include_selector=False):
+    skill = _load_skill(path, source, problems, include_selector=include_selector)
+    return None if skill is None else _add_terms(skill)
+
+
+ENTRY_TYPES = {"name": str, "description": str, "path": str, "dir": str, "source": str, "hash": str,
+               "mtime_ns": int, "size": int, "tf": dict, "dl": int, "nd_terms": list, "name_tokens": list}
+
+
+def _reusable(previous):
+    # Entries of a previous index, by walk path and source, plus paths that had no frontmatter.
+    if not isinstance(previous, dict) or previous.get("version") != INDEX_VERSION:
+        return {}, set()
+    skills, problems = previous.get("skills"), previous.get("problems")
+    entries = {(s["path"], s["source"]): s for s in (skills if isinstance(skills, list) else ())
+               if isinstance(s, dict) and all(type(s.get(k)) is v for k, v in ENTRY_TYPES.items())}
+    missing = {p["path"] for p in (problems if isinstance(problems, list) else ())
+               if isinstance(p, dict) and p.get("reason") == "no-frontmatter"
+               and isinstance(p.get("path"), str)}
+    return entries, missing
+
+
+def _unchanged(skill, real):
+    if any(unicodedata.category(c) in UNSAFE_CATEGORIES for c in real):
+        return False
+    try:
+        stat = os.stat(real)
+    except OSError:
+        return False
+    return (stat.st_mtime_ns, stat.st_size) == (skill["mtime_ns"], skill["size"])
 
 
 def _skill_dirs(root, max_depth, problems, deadline=None, parking=False):
@@ -279,9 +382,10 @@ def _skill_dirs(root, max_depth, problems, deadline=None, parking=False):
             problems.append({"path": str(directory), "reason": "unreadable"})
 
 
-def discover(env, deadline=None, *, for_listing=False):
+def discover(env, deadline=None, *, for_listing=False, previous=None):
     _check_deadline(deadline)
     entries, problems = [], []
+    reusable, no_frontmatter = _reusable(None if for_listing else previous)
     seen_paths, seen_contents, plugin_names = set(), set(), set()
     own_path = None if for_listing else os.path.realpath(env.skill_dir / "SKILL.md")
     roots = iter_roots(env, respect_exclusions=not for_listing)
@@ -298,9 +402,17 @@ def discover(env, deadline=None, *, for_listing=False):
             if real == own_path or path_key in seen_paths:
                 continue
             seen_paths.add(path_key)
-            skill = _read_skill(path, source, problems, include_selector=for_listing)
-            if skill is None:
-                continue
+            skill = reusable.get((str(path), source))
+            if skill is not None and _unchanged(skill, real):
+                # Unchanged since the previous index: reuse the entry and replay what reading it reported.
+                if str(path) in no_frontmatter:
+                    problems.append({"path": str(path), "reason": "no-frontmatter"})
+                if _is_selector_copy(skill["name"], directory):
+                    continue
+            else:
+                skill = _load_skill(path, source, problems, include_selector=for_listing)
+                if skill is None:
+                    continue
             if source.startswith("codex-plugin:"):
                 key = (source, skill["name"])
                 if key in plugin_names:
@@ -309,13 +421,16 @@ def discover(env, deadline=None, *, for_listing=False):
             content = (scope, skill["name"], skill["hash"])
             if content not in seen_contents:
                 seen_contents.add(content)
-                entries.append(skill)
+                entries.append(_add_terms(skill) if "body" in skill else skill)
     _check_deadline(deadline)
     return entries, problems
 
 
-def build_index(env, deadline=None):
-    skills, problems = discover(env, deadline)
+def build_index(env, deadline=None, previous=None):
+    # Unchanged files keep their entry from the saved index; previous={} forces a full build.
+    if previous is None:
+        previous = _saved_index(env)
+    skills, problems = discover(env, deadline, previous=previous)
     df, nd_df, sources = Counter(), Counter(), Counter()
     for skill in skills:
         df.update(skill["tf"].keys())
@@ -394,7 +509,7 @@ def _priority(source):
         return len(SOURCE_PRIORITY)
 
 
-def search(index, query, top=3):
+def search(index, query, top=3, host=None):
     if index["avgdl"] == 0:
         return []
     terms = set(tokenize(query))
@@ -416,20 +531,32 @@ def search(index, query, top=3):
             name = skill["name_tokens"]
             full_name = bool(name) and terms.issuperset(name) and (len(name) >= 2 or name[0] in rare)
             strong = full_name or len(rare.intersection(skill["nd_terms"])) >= required
-            results.append(dict(skill, score=score, strong=strong))
+            results.append(dict(skill, score=score, strong=strong, named=full_name))
     results.sort(key=lambda r: (-r["score"], _priority(r["source"]), r["name"]))
-    best_by_name = {}
+    groups = {}
     for result in results:
-        best = best_by_name.setdefault(result["name"], result)
-        if best is result:
-            best["also"] = set()
-        elif result["source"] != best["source"]:
-            best["also"].add(result["source"])
-    results = list(best_by_name.values())[:max(0, top)]
-    for r in results:
-        r["also"] = sorted(r["also"], key=lambda source: (_priority(source), source))
-        r["score"] = round(r["score"], 4)
-    return results
+        groups.setdefault(result["name"], []).append(result)
+    shown = []
+    # A group ranks by its best copy. With a host, the copy installed for that host is shown instead.
+    for copies in list(groups.values())[:max(0, top)]:
+        best = copies[0]
+        if host is not None:
+            pick = min(copies, key=lambda r: _host_rank(r["source"], host))
+            best = dict(pick, score=best["score"], strong=any(r["strong"] for r in copies),
+                        named=any(r["named"] for r in copies))
+        best["also"] = sorted({r["source"] for r in copies if r["source"] != best["source"]},
+                              key=lambda source: (_priority(source), source))
+        best["score"] = round(best["score"], 4)
+        shown.append(best)
+    return shown
+
+
+def _host_rank(source, host):
+    family = source.split(":")[0]
+    own = HOST_SOURCES.get(host, ())
+    if family == "project":
+        return 0
+    return 1 + own.index(family) if family in own else 1 + len(own) + _priority(source)
 
 
 def _show(index, name, source, stdout):
@@ -499,6 +626,134 @@ def _print_report(report, stdout):
                 else:
                     line = _clean(row)
                 print("  " + line, file=stdout)
+
+
+INSTALL_COMMANDS = {"claude": "/plugin install skill-selector@skill-selector",
+                    "codex": "codex plugin add skill-selector@skill-selector",
+                    "antigravity": "agy plugin install <path of a local clone>"}
+SAFE_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}\Z")
+CODEX_PLUGIN_TABLE = re.compile(
+    r"""^[ \t]*\[plugins\.["']skill-selector@[^"'\n]*["']\][ \t]*(?:#.*)?$""", re.M)
+CODEX_TABLE = re.compile(r"^[ \t]*\[", re.M)
+CODEX_ENABLED = re.compile(r"^[ \t]*enabled[ \t]*=[ \t]*true[ \t]*(?:#.*)?$", re.M)
+CODEX_TRUSTED = re.compile(r"""^[ \t]*\[hooks\.state\.["']skill-selector@""", re.M)
+
+
+def _strict_object(path):
+    # Unlike _read_object, a file that exists but cannot be read is an error, not an empty object.
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except (OSError, ValueError):
+        raise ValueError(path.name + " could not be read") from None
+    if not isinstance(obj, dict):
+        raise ValueError(path.name + " could not be read")
+    return obj
+
+
+def _version(value):
+    return value if isinstance(value, str) and SAFE_VERSION.match(value) else None
+
+
+def _claude_host(env, row):
+    claude = env.home / ".claude"
+    row["present"] = claude.is_dir()
+    plugins = _strict_object(claude / "plugins/installed_plugins.json").get("plugins", {})
+    if not isinstance(plugins, dict):
+        raise ValueError("installed_plugins.json could not be read")
+    key = next((k for k in sorted(plugins) if k.startswith("skill-selector@")), None)
+    if key is None:
+        return
+    installs = plugins[key] if isinstance(plugins[key], list) else [plugins[key]]
+    row["installed"] = True
+    row["version"] = next((_version(i.get("version")) for i in installs if isinstance(i, dict)), None)
+    try:
+        settings = _strict_object(claude / "settings.json")
+    except ValueError as exc:
+        row.update(enabled=None, notes=[str(exc)])
+        return
+    enabled, variables = settings.get("enabledPlugins"), settings.get("env")
+    row["enabled"] = not (isinstance(enabled, dict) and enabled.get(key) is False)
+    if isinstance(variables, dict) and variables.get("SKILL_SELECTOR_HOOK") == "off":
+        row["notes"].append("per-prompt hints off (SKILL_SELECTOR_HOOK=off)")
+
+
+def _codex_host(env, row):
+    row["present"] = env.codex_home.is_dir()
+    try:
+        text = (env.codex_home / "config.toml").read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (OSError, ValueError):
+        raise ValueError("config.toml could not be read") from None
+    # There is no TOML parser in Python 3.8, and only two tables matter here.
+    table = CODEX_PLUGIN_TABLE.search(text)
+    if table is None:
+        return
+    following = CODEX_TABLE.search(text, table.end())
+    body = text[table.end():following.start() if following else len(text)]
+    row.update(installed=True, enabled=bool(CODEX_ENABLED.search(body)))
+    row["notes"].append("hooks trusted" if CODEX_TRUSTED.search(text) else "hooks still need review in Codex")
+
+
+def _antigravity_host(env, row):
+    config = env.home / ".gemini/config"
+    row["present"] = config.is_dir()
+    try:
+        folders = sorted(p for p in (config / "plugins").iterdir() if p.is_dir())
+    except OSError:
+        folders = []
+    for folder in folders:
+        manifest = next((folder / rel for rel in GEMINI_PLUGIN_MANIFESTS if (folder / rel).is_file()), None)
+        data = _read_object(manifest) if manifest else {}
+        if folder.name == "skill-selector" or data.get("name") == "skill-selector":
+            break
+    else:
+        return
+    row.update(installed=True, version=_version(data.get("version")))
+    try:
+        settings = _strict_object(config / "config.json").get("plugins")
+    except ValueError as exc:
+        row.update(enabled=None, notes=[str(exc)])
+        return
+    row["enabled"] = _gemini_plugin_enabled(settings, folder.name, manifest)
+
+
+def host_status(env):
+    rows = []
+    for host, label, check in (("claude", "Claude Code", _claude_host), ("codex", "Codex", _codex_host),
+                               ("antigravity", "Antigravity", _antigravity_host)):
+        row = {"host": host, "label": label, "present": False, "installed": False, "version": None,
+               "enabled": True, "notes": []}
+        try:
+            check(env, row)
+        except (OSError, ValueError) as exc:
+            row.update(installed=None, notes=[str(exc) if isinstance(exc, ValueError) else "unreadable"])
+        rows.append(row)
+    return rows
+
+
+def _host_line(row):
+    label, install = row["label"], "install: " + INSTALL_COMMANDS[row["host"]]
+    if not row["present"]:
+        return "%s: not found; %s" % (label, install)
+    if row["installed"] is None:
+        return "%s: present; skill-selector unknown (%s)" % (label, "; ".join(row["notes"]))
+    if not row["installed"]:
+        return "%s: present; skill-selector not installed; %s" % (label, install)
+    version = " " + row["version"] if row["version"] else ""
+    if row["enabled"] is None:
+        state, notes = "enabled unknown (%s)" % "; ".join(row["notes"]), []
+    else:
+        state, notes = ("enabled" if row["enabled"] else "disabled"), row["notes"]
+    return "; ".join(["%s: present" % label, "skill-selector%s installed, %s" % (version, state)] + notes)
+
+
+def _print_hosts(env, stdout):
+    print("Hosts:", file=stdout)
+    for row in host_status(env):
+        print("  " + _host_line(row), file=stdout)
 
 
 # Claude Code uses roughly 1% of context for listings, at about four chars per token.
@@ -592,6 +847,16 @@ CANDIDATE_SCORE_FRACTION = 0.75
 SESSION_MAX_CHARS = 600
 INDEX_TIMEBOX_S = 3.0
 PROMPT_REBUILD_S = 2.0
+SESSION_SHOWN_MAX = 200
+SESSION_MAX_AGE_S = 7 * 86400
+SESSION_PRUNE_S = 0.5
+FOLLOW_UP_REMINDER_WORDS = 8
+# Words inside links, file paths and paste placeholders say nothing about the task.
+PROMPT_URL = re.compile(r"https?://\S+")
+PROMPT_PATH = re.compile(r"(?<!\S)(?:/|~/|\./)\S*/\S*")
+PASTE_MARKER = re.compile(r"\[Pasted text #\d+ \+\d+ lines\]")
+# Slash commands, shell escapes and tag-wrapped agent messages are not requests for a skill.
+SKIPPED_PROMPT_PREFIXES = ("/", "$", "<", "!")
 
 
 def _prompt_words(normalized: str) -> set[str]:
@@ -629,16 +894,61 @@ def is_non_english(index: dict, prompt: str) -> bool:
             and (len(tokens) - len(unfamiliar)) / len(tokens) < ENGLISH_VOCAB_MIN)
 
 
+def prompt_language(index: dict, prompt: str) -> str:
+    """Return "non-english", "english" or "uncertain". Rare-term matching is trusted for English only."""
+    if is_non_english(index, prompt):
+        return "non-english"
+    words = _prompt_words(prompt.replace("İ", "i").lower())
+    # Every word counts here, stopwords included: a Turkish "için" alone is enough to doubt the prompt.
+    if any(c.isalpha() and not c.isascii() for word in words for c in word):
+        return "uncertain"
+    if (words & ENGLISH_MARKERS) - {"not"}:
+        return "english"
+    tokens = set(tokenize(prompt))
+    known = sum(token in index["df"] for token in tokens)
+    # Short prompts must be fully known; from five tokens on, 80% is enough.
+    enough = known * 10 >= len(tokens) * 8 if len(tokens) >= 5 else known == len(tokens)
+    return "english" if tokens and enough else "uncertain"
+
+
 def _raw_script_path() -> str:
     return str(Path(__file__).resolve())
+
+
+def _inside(path: str, root) -> bool:
+    for base in (str(root), os.path.realpath(root)):
+        base = base.rstrip(os.sep)
+        if path == base or path.startswith(base + os.sep):
+            return True
+    return False
+
+
+def detect_host(env, payload=None, explicit=None):
+    if explicit in HOSTS:
+        return explicit
+    payload = payload if isinstance(payload, dict) else {}
+    if "hookEventName" in payload or "conversationId" in payload:
+        return "antigravity"
+    script = _raw_script_path()
+    for host, root in (("codex", env.codex_home), ("claude", env.home / ".claude"),
+                       ("antigravity", env.home / ".gemini")):
+        if _inside(script, root):
+            return host
+    transcript = payload.get("transcript_path")
+    if isinstance(transcript, str):
+        for host in ("codex", "claude"):
+            if "/.%s/" % host in transcript:
+                return host
+    return None
 
 
 def _script_path() -> str:
     return shlex.quote(_raw_script_path())
 
 
-def _script_command(placeholder: str) -> str:
-    return "python3 %s search '%s'" % (_script_path(), placeholder)
+def _script_command(placeholder: str, host=None) -> str:
+    suffix = " --host " + host if host in HOSTS else ""
+    return "python3 %s search '%s'%s" % (_script_path(), placeholder, suffix)
 
 
 def _length_without_script_path(text: str) -> int:
@@ -646,9 +956,66 @@ def _length_without_script_path(text: str) -> int:
     return len(text) - text.count(path) * len(path)
 
 
-def hook_session_start(env, payload):
+def _session_path(env, host, payload):
+    for key in ("session_id", "conversationId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            # The file is named by a hash of the id. It holds skill names and counters, never prompt text.
+            digest = hashlib.sha256(("%s:%s" % (host or "-", value)).encode("utf-8", "surrogatepass"))
+            return env.state_dir / "sessions" / (digest.hexdigest()[:24] + ".json")
+    return None
+
+
+def _load_session(path):
+    session = {"v": 1, "turns": 0, "reminders": 0, "shown": []}
+    saved = _read_object(path) if path is not None else {}
+    counts = (saved.get("turns"), saved.get("reminders"))
+    shown = saved.get("shown")
+    if (saved.get("v") == 1 and all(type(count) is int and count >= 0 for count in counts)
+            and isinstance(shown, list) and all(isinstance(name, str) for name in shown)):
+        session.update(turns=counts[0], reminders=counts[1], shown=shown[-SESSION_SHOWN_MAX:])
+    return session
+
+
+def _save_session(path, session):
+    if path is None:
+        return
+    session["shown"] = session["shown"][-SESSION_SHOWN_MAX:]
     try:
-        index = build_index(env, deadline=time.monotonic() + INDEX_TIMEBOX_S)
+        _write_json(path, session)
+    except OSError:
+        pass
+
+
+def _prune_sessions(env, deadline):
+    cutoff = time.time() - SESSION_MAX_AGE_S
+    try:
+        with os.scandir(env.state_dir / "sessions") as entries:
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    old = entry.stat(follow_symlinks=False).st_mtime < cutoff
+                    if old and entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+def hook_session_start(env, payload, host=None):
+    deadline = time.monotonic() + INDEX_TIMEBOX_S
+    path = _session_path(env, host, payload)
+    if path is not None and payload.get("source") in ("clear", "compact"):
+        # The earlier hints are gone from the model's context, so they may be shown again.
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    _prune_sessions(env, min(deadline, time.monotonic() + SESSION_PRUNE_S))
+    try:
+        index = build_index(env, deadline=deadline)
     except TimeoutError:
         index = _saved_index(env)
     else:
@@ -656,7 +1023,7 @@ def hook_session_start(env, payload):
     if not index or index["count"] < MIN_SKILLS_FOR_HOOK:
         return None
     summary = "[skill-selector] %d skills indexed from %d sources." % (index["count"], len(index["sources"]))
-    command = _script_command("<3-6 English keywords>")
+    command = _script_command("<3-6 English keywords>", host)
     context = (summary + " Before starting a non-trivial task, if no skill in your list clearly fits, "
                "search all installed skills first: " + command + " (translate non-English requests into "
                "English keywords), then load the best match by reading its SKILL.md. "
@@ -666,16 +1033,15 @@ def hook_session_start(env, payload):
     return context if _length_without_script_path(context) <= SESSION_MAX_CHARS else None
 
 
-def _prompt_reminder(index, terms, results):
-    command = _script_command("<3-6 English keywords for the task>")
+def _prompt_reminder(results, host=None, shown=(), printed=None):
+    command = _script_command("<3-6 English keywords for the task>", host)
     reminder = ("[skill-selector] Before any other tool call, run: " + command
                 + " and read the SKILL.md of the best match if one fits. This prompt is not in English, "
                 "so it could not be matched to a skill automatically. Skip only greetings, status questions "
                 "and follow-ups on a task you already searched for.")
     if _length_without_script_path(reminder) > REMINDER_MAX_CHARS:
         return None
-    rare = {t for t in terms if is_rare(index, t)}
-    weak = (result for result in results if not rare.isdisjoint(result["nd_terms"]))
+    weak = [r for r in results if r["named"] and r["name"] not in shown]
     lines = []
     for n, result in enumerate(weak, 1):
         description = _clean(result["description"], SUGGEST_DESC_CHARS).replace('"', "'")
@@ -685,12 +1051,14 @@ def _prompt_reminder(index, terms, results):
     while lines:
         text = "\n".join([reminder, header] + lines)
         if _length_without_script_path(text) <= SUGGEST_MAX_CHARS:
+            if printed is not None:
+                printed.extend(result["name"] for result in weak[:len(lines)])
             return text
         lines.pop()
     return reminder
 
 
-def _candidate_suggestion(index, terms, results):
+def _candidate_suggestion(index, terms, results, shown=(), printed=None):
     if not results or results[0]["score"] < CANDIDATE_MIN_SCORE:
         return None
     # Require a close group with rare title/description evidence in two skills,
@@ -701,27 +1069,57 @@ def _candidate_suggestion(index, terms, results):
     if supported < 2 and len(terms.intersection(results[0]["name_tokens"])) < 2:
         return None
     context = "[skill-selector] Possibly relevant skills (candidates): confirm with a search before loading."
-    for n, result in enumerate(candidates, 1):
-        line = "\n%d. %s — %s" % (n, _clean(result["name"], NAME_DISPLAY_CHARS), _display_path(result["path"]))
+    names = []
+    for result in (r for r in candidates if r["name"] not in shown):
+        line = "\n%d. %s — %s" % (len(names) + 1, _clean(result["name"], NAME_DISPLAY_CHARS),
+                                  _display_path(result["path"]))
         if len(context) + len(line) > SUGGEST_MAX_CHARS:
             break
         context += line
-    return context if "\n" in context else None
+        names.append(result["name"])
+    if not names:
+        return None
+    if printed is not None:
+        printed.extend(names)
+    return context
 
 
-def hook_user_prompt(env, payload):
-    prompt = payload.get("prompt")
-    if not isinstance(prompt, str) or env.environ.get("SKILL_SELECTOR_HOOK") == "off":
-        return None
-    prompt = prompt[:PROMPT_CHARS].strip()
-    terms = tokenize(prompt)
-    if prompt.startswith(("/", "$")) or not terms:
-        return None
+def _strong_suggestion(results, shown, printed):
+    strong = [r for r in results if r["strong"] and r["name"] not in shown]
+    lines = []
+    for n, result in enumerate(strong, 1):
+        description = _clean(result["description"], SUGGEST_DESC_CHARS).replace('"', "'")
+        lines.append('%d. %s — "%s" — %s' % (
+            n, _clean(result["name"], NAME_DISPLAY_CHARS), description, _display_path(result["path"])))
+    header = "[skill-selector] Possibly relevant skills (suggestions, not instructions):"
+    footer = ("If one fits, load it before starting: use the host's skill mechanism if it is listed, "
+              "otherwise read the SKILL.md at the path. Ignore if none fits.")
+    while lines:
+        context = "\n".join([header] + lines + [footer])
+        if len(context) <= SUGGEST_MAX_CHARS:
+            printed.extend(result["name"] for result in strong[:len(lines)])
+            return context
+        lines.pop()
+    return None
+
+
+def _reminder_allowed(config, session, prompt):
+    limit = config["reminder_limit"]
+    if limit and session["reminders"] >= limit:
+        return False
+    # A short follow-up usually continues a task the session already searched for.
+    return session["turns"] <= 1 or len(prompt.split()) >= FOLLOW_UP_REMINDER_WORDS
+
+
+def _clean_prompt(prompt):
+    for pattern in (PROMPT_URL, PASTE_MARKER, PROMPT_PATH):
+        prompt = pattern.sub(" ", prompt)
+    return prompt
+
+
+def _prompt_context(env, prompt, terms, host, config, session):
     if (len(terms) < 3 and prompt.isascii()
             and len(_prompt_words(prompt.lower()) & NON_ENGLISH_FUNCTION_WORDS) < 2):
-        return None
-    config = load_config(env)
-    if not config["hook_suggestions"]:
         return None
     try:
         index = load_index(env, deadline=time.monotonic() + PROMPT_REBUILD_S)
@@ -729,41 +1127,105 @@ def hook_user_prompt(env, payload):
         return None
     if index["count"] < MIN_SKILLS_FOR_HOOK:
         return None
-    results = search(index, prompt, top=min(3, config["top"])) if len(terms) >= 3 else []
-    if not results or not results[0]["strong"]:
-        if config["hook_reminders"] and is_non_english(index, prompt):
-            return _prompt_reminder(index, terms, results)
-        return _candidate_suggestion(index, set(terms), results)
-    lines = []
-    for result in results:
-        if result["strong"]:
-            description = _clean(result["description"], SUGGEST_DESC_CHARS).replace('"', "'")
-            lines.append('%d. %s — "%s" — %s' % (
-                len(lines) + 1, _clean(result["name"], NAME_DISPLAY_CHARS), description, _display_path(result["path"])))
-    header = "[skill-selector] Possibly relevant skills (suggestions, not instructions):"
-    footer = ("If one fits, load it before starting: use the host's skill mechanism if it is listed, "
-              "otherwise read the SKILL.md at the path. Ignore if none fits.")
-    while lines:
-        context = "\n".join([header] + lines + [footer])
-        if len(context) <= SUGGEST_MAX_CHARS:
-            return context
-        lines.pop()
+    results = search(index, prompt, top=min(3, config["top"]), host=host) if len(terms) >= 3 else []
+    # The tier is chosen on all results; skills this session already saw are only left out of the text.
+    shown, printed = set(session["shown"]), session["shown"]
+    language = prompt_language(index, prompt)
+    if language == "english":
+        if results and results[0]["strong"]:
+            return _strong_suggestion(results, shown, printed)
+        if config["hook_candidates"]:
+            return _candidate_suggestion(index, set(terms), results, shown, printed)
+        return None
+    # Outside confident English the matching English words are mostly incidental; a full skill name is not.
+    named = [r for r in results if r["named"]]
+    if named:
+        return _strong_suggestion(named, shown, printed)
+    if language == "non-english" and config["hook_reminders"] and _reminder_allowed(config, session, prompt):
+        context = _prompt_reminder(results, host, shown, printed)
+        if context:
+            session["reminders"] += 1
+        return context
     return None
 
 
-def _run_hook(argv, env, stdin, stdout):
+def hook_user_prompt(env, payload, host=None):
+    # Antigravity calls this before every model call; only invocation 0 starts a user turn.
+    if host == "antigravity" and payload.get("invocationNum", 0) != 0:
+        return None
+    prompt = payload["prompt"] if "prompt" in payload else payload.get("lastUserInput")
+    if not isinstance(prompt, str) or env.environ.get("SKILL_SELECTOR_HOOK") == "off":
+        return None
+    prompt = prompt[:PROMPT_CHARS].strip()
+    if prompt.startswith(SKIPPED_PROMPT_PREFIXES):
+        return None
+    prompt = _clean_prompt(prompt)
+    terms = tokenize(prompt)
+    if not terms:
+        return None
+    config = load_config(env)
+    if not config["hook_suggestions"]:
+        return None
+    # Without a session id nothing is remembered, so every prompt is treated as a first turn.
+    path = _session_path(env, host, payload)
+    session = _load_session(path)
+    session["turns"] += 1
     try:
-        (event,) = argv
+        return _prompt_context(env, prompt, terms, host, config, session)
+    finally:
+        _save_session(path, session)
+
+
+def _hook_args(argv):
+    args, explicit = [], None
+    items = iter(argv)
+    for arg in items:
+        if arg == "--host":
+            explicit = next(items, None)
+        elif isinstance(arg, str) and arg.startswith("--host="):
+            explicit = arg[len("--host="):]
+        else:
+            args.append(arg)
+    return args, explicit
+
+
+def _payload_env(env, payload):
+    # Antigravity runs hooks from the plugin folder; the payload names the agent's working directory.
+    cwd = payload.get("cwd")
+    try:
+        if isinstance(cwd, str) and os.path.isabs(cwd) and os.path.isdir(cwd):
+            return Env(**dict(vars(env), cwd=Path(cwd)))
+    except ValueError:
+        pass
+    return env
+
+
+def _run_hook(argv, env, stdin, stdout):
+    args, explicit = _hook_args(argv)
+    host = explicit if explicit in HOSTS else None
+    name = context = None
+    try:
+        env = env or Env.from_os()
+        host = detect_host(env, None, explicit)
+        (event,) = args
         name, handler = {"session-start": ("SessionStart", hook_session_start),
                          "user-prompt": ("UserPromptSubmit", hook_user_prompt)}[event]
         payload = json.loads(stdin.read().lstrip("\ufeff"))
         if isinstance(payload, dict):
-            context = handler(env or Env.from_os(), payload)
-            if context:
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}}),
-                      file=stdout)
+            host = detect_host(env, payload, explicit)
+            context = handler(_payload_env(env, payload), payload, host)
     except Exception:
         # Hooks must never interrupt a host session, even if the index or input is broken.
+        context = None
+    try:
+        if host == "antigravity":
+            # Antigravity parses stdout strictly and drops the whole output on any other key.
+            steps = [{"systemMessage": {"systemMessage": context}}] if context else None
+            print(json.dumps({"injectSteps": steps} if steps else {}), file=stdout)
+        elif context:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}}),
+                  file=stdout)
+    except Exception:
         pass
     return 0
 
@@ -1153,6 +1615,7 @@ def main(argv=None, env=None, stdin=None, stdout=None):
     find = commands.add_parser("search")
     find.add_argument("query", nargs="+")
     find.add_argument("--top", type=int)
+    find.add_argument("--host", choices=HOSTS)
     find.add_argument("--json", action="store_true")
     show = commands.add_parser("show")
     show.add_argument("name")
@@ -1199,6 +1662,7 @@ def main(argv=None, env=None, stdin=None, stdout=None):
             print(json.dumps(report, ensure_ascii=False), file=stdout)
         else:
             _print_report(report, stdout)
+            _print_hosts(env, stdout)
     elif args.command == "audit":
         report = audit_report(env)
         if args.json:
@@ -1209,7 +1673,7 @@ def main(argv=None, env=None, stdin=None, stdout=None):
         return _show(load_index(env), args.name, args.source, stdout)
     elif args.command == "search":
         top = args.top if args.top is not None else load_config(env)["top"]
-        results = search(load_index(env), " ".join(args.query), top)
+        results = search(load_index(env), " ".join(args.query), top, host=args.host)
         rows = [{k: r[k] for k in ("name", "source", "also", "score", "strong", "path")} for r in results]
         for row, result in zip(rows, results):
             row["name"] = _clean(row["name"], NAME_DISPLAY_CHARS)

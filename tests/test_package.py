@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 from pathlib import Path
@@ -71,3 +72,47 @@ class PackageTests(SelectorCase):
         self.assertEqual(installed.main(["search", "supplier invoices", "--json"], stdout=out), 0)
         row, = json.loads(out.getvalue())
         self.assertEqual((row["name"], row["source"]), ("quartz", "library"))
+
+
+ANTIGRAVITY_KEYS = {"name", "description", "logo", "suggestedPrompts", "displayName", "version",
+                    "author", "homepage", "repository", "disabled"}
+CODEX_HOOKS_SHA256 = "32ee62fe9d2fa5bc85723aefe587ae46cf925927cd112431e576c8b2a9a9f8f7"
+
+
+class AntigravityPackageTests(SelectorCase):
+    def test_antigravity_manifest_uses_documented_keys_only(self):
+        manifest = json.loads((REPO / ".antigravity-plugin/plugin.json").read_text())
+        self.assertLessEqual(set(manifest), ANTIGRAVITY_KEYS)
+        self.assertEqual(manifest["name"], "skill-selector")
+        self.assertEqual(manifest["displayName"], "Skill Selector")
+        self.assertTrue((REPO / manifest["logo"]).is_file())
+        self.assertTrue(1 <= len(manifest["suggestedPrompts"]) <= 3)
+        claude = json.loads((REPO / ".claude-plugin/plugin.json").read_text())
+        self.assertEqual(manifest["description"], claude["description"])
+        self.assertEqual(manifest["author"], {"name": "Batu"})
+
+    def test_antigravity_hooks_json(self):
+        hooks = json.loads((REPO / "hooks.json").read_text())
+        self.assertEqual(list(hooks), ["skill-selector"])
+        events = hooks["skill-selector"]
+        self.assertEqual(set(events), {"SessionStart", "PreInvocation"})
+        for event, handlers in events.items():
+            with self.subTest(event=event):
+                self.assertIsInstance(handlers, list)
+                for handler in handlers:
+                    self.assertEqual(handler["type"], "command")
+                    words = shlex.split(handler["command"])
+                    self.assertEqual(words[0], "python3")
+                    self.assertFalse(Path(words[1]).is_absolute())
+                    self.assertEqual((REPO / words[1]).resolve(), SCRIPT.resolve())
+                    self.assertEqual(words[-2:], ["--host", "antigravity"])
+
+    def test_manifest_versions_match(self):
+        versions = {f: json.loads((REPO / f).read_text())["version"]
+                    for f in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
+                              ".antigravity-plugin/plugin.json")}
+        self.assertEqual(len(set(versions.values())), 1, versions)
+
+    def test_claude_codex_hooks_file_is_pinned(self):
+        digest = hashlib.sha256((REPO / "hooks/claude-codex-hooks.json").read_bytes()).hexdigest()
+        self.assertEqual(digest, CODEX_HOOKS_SHA256)
