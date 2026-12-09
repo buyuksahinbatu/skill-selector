@@ -60,14 +60,14 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 ## How it behaves
 
 - **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so unchanged skills are not parsed again.
-- **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. A prompt of one or two words is matched by skill name only, in any language. Generic prompts usually stay quiet.
+- **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. A prompt with fewer than three words, not counting common words such as "the" or "and", is matched by skill name only, in any language. Text in a script written without word spaces (Chinese, Japanese, Thai and similar) is not treated as short. Generic prompts usually stay quiet.
 - **Cleaning:** before matching, the hook removes links (`http://`, `https://`), file paths (a word that starts with `/`, `~/` or `./` and contains another `/`) and paste placeholders such as `[Pasted text #1 +40 lines]`. If nothing is left, it stays silent. Prompts that start with `/`, `$`, `<` or `!` (commands, shell escapes, tag-wrapped agent messages) are ignored; a prompt that opens with a file path is not taken for a command.
 - **Search-first reminder:** for a non-English prompt, the hook asks the model to run a search with English keywords first. A reminder that is withheld prints nothing.
 - **Once per session:** each skill is suggested at most once per session. The search-first reminder is sent at most `reminder_limit` times per session (default 1). After the first prompt of a session, it is sent only for prompts of 8 words or more. A session start with source `clear` or `compact` resets this, because the earlier hints are gone from the model's context.
 - **Antigravity:** the hook acts only at the start of a user turn, not on every model call within it.
 - **Below 50 skills** the host's own list is complete, so the hooks stay silent.
 
-Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): 4.4% of follow-up prompts got a hint, down from 34% in 0.1.0.
+Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): about 4% of follow-up prompts got a hint, down from 34% in 0.1.0.
 
 Turn all per-prompt hints off, the reminder included, with `SKILL_SELECTOR_HOOK=off` or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn only the non-English reminder off with `"hook_reminders": false`. Headless or scripted runs can set `SKILL_SELECTOR_HOOK=off` to silence per-prompt hints.
 
@@ -174,6 +174,7 @@ Upload `dist/skill-selector-pack.zip` under Customize > Skills, in place of `ski
 ## Limits
 
 - Matching is lexical (BM25 over names, descriptions and the start of each skill body). It does not understand synonyms; the model bridges that by choosing the search keywords.
+- A skill named in the prompt is suggested only when it is among the three best lexical matches, so a short generic name (for example `blog`) can be outranked by longer sibling skills. Ask for a search by name instead.
 - Suggestions are hints. The model decides whether a skill fits, and following a non-English reminder is up to the model too: it worked in most but not all of our test runs.
 - Codex has a built-in skill search for its own skills. This plugin adds search across all hosts' skill folders and the prompt-time hints.
 

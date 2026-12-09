@@ -251,7 +251,8 @@ class HookTests(SelectorCase):
 
     def test_short_non_english_tasks_get_reminders_but_greetings_stay_silent(self):
         self.prepare(300)
-        for prompt in ("Merhaba, dosyayı biçimlendir",
+        # Round 6: four or more ideographs are not a short prompt, so this gets the reminder again.
+        for prompt in ("Merhaba, dosyayı biçimlendir", "生成报告",
                        "corrige el error del sitio", "CORRIGE EL ERROR DEL SITIO",
                        "ouvre le formulaire dans chrome", "ajusta una de las tablas"):
             with self.subTest(prompt=prompt):
@@ -259,7 +260,7 @@ class HookTests(SelectorCase):
                 self.assertIn("Before any other tool call", context)
                 self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
         # Round 5: prompts of one or two tokens only get a suggestion for a skill they name in full.
-        for prompt in ("dosyayı biçimlendir", "生成报告",
+        for prompt in ("dosyayı biçimlendir", "报告",
                        "Merhaba!", "Sağ olun.", "Teşekkür ederim, sorun kayboluyor."):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(self.s.hook_user_prompt(self.env, {"prompt": prompt}))

@@ -341,8 +341,9 @@ def _reusable(previous):
     if not isinstance(previous, dict) or previous.get("version") != INDEX_VERSION:
         return {}, set()
     skills, problems = previous.get("skills"), previous.get("problems")
-    entries = {(s["path"], s["source"]): s for s in (skills if isinstance(skills, list) else ())
-               if _valid_entry(s)}
+    # Only the known fields of a valid entry are kept; anything else in the file is not trusted.
+    entries = {(s["path"], s["source"]): {k: s[k] for k in ENTRY_TYPES}
+               for s in (skills if isinstance(skills, list) else ()) if _valid_entry(s)}
     missing = {p["path"] for p in (problems if isinstance(problems, list) else ())
                if isinstance(p, dict) and p.get("reason") == "no-frontmatter"
                and isinstance(p.get("path"), str)}
@@ -354,7 +355,8 @@ def _valid_entry(skill):
     if not (isinstance(skill, dict) and all(type(skill.get(k)) is v for k, v in ENTRY_TYPES.items())):
         return False
     return bool(SAFE_NAME.match(skill["name"]) and skill["dl"] >= 0
-                and all(type(k) is str and type(v) is int for k, v in skill["tf"].items())
+                and not SURROGATES.search(skill["description"] + skill["path"])
+                and all(type(k) is str and type(v) is int and v > 0 for k, v in skill["tf"].items())
                 and all(type(t) is str for t in skill["nd_terms"] + skill["name_tokens"]))
 
 
@@ -618,7 +620,7 @@ def doctor_report(index):
     return {"total": index["count"], "listing_bytes": sum(row["listing_bytes"] for row in sources),
             "sources": sources, "duplicates": duplicates,
             "empty_descriptions": [s["path"] for s in index["skills"] if not s["description"]],
-            "problems": index["problems"],
+            "problems": [dict(p, path=_display_path(p["path"])) for p in index["problems"]],
             "longest_descriptions": [{"name": s["name"], "source": s["source"], "chars": len(s["description"])}
                                      for s in longest]}
 
@@ -635,7 +637,7 @@ def _print_report(report, stdout):
                 if key == "duplicates":
                     line = _clean(row["name"], NAME_DISPLAY_CHARS) + "  " + ", ".join(map(_clean, row["sources"]))
                 elif key == "problems":
-                    line = "{path}  [{reason}]".format(**dict(row, path=_clean(row["path"])))
+                    line = "{path}  [{reason}]".format(**dict(row, path=_display_path(row["path"])))
                 elif key == "longest_descriptions":
                     line = "{name}  [{source}]  {chars} chars".format(
                         **dict(row, name=_clean(row["name"], NAME_DISPLAY_CHARS), source=_clean(row["source"])))
@@ -884,6 +886,12 @@ PROMPT_PATH = re.compile(r"(?<!\S)(?:/|~/|\./)\S*/\S*")
 PASTE_MARKER = re.compile(r"\[Pasted text #\d+ \+\d+ lines\]")
 # Slash commands, shell escapes and tag-wrapped agent messages are not requests for a skill.
 COMMAND_PREFIXES = ("$", "<", "!")
+# Scripts written without spaces between words (CJK ideographs, Hiragana, Katakana, Thai, Lao, Khmer,
+# Myanmar): a whole sentence can be one or two tokens, so a run of four such characters is never short.
+# The run is measured on the text, vowel signs included, because tokenize splits some scripts at them.
+UNSPACED_RUN = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u19e0-\u19ff\u3040-\u30ff"
+                          "\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\ua9e0-\ua9ff\uaa60-\uaa7f"
+                          "\uf900-\ufaff\uff66-\uff9f\U00020000-\U0002fa1f]{4}")
 
 
 def _prompt_words(normalized: str) -> set[str]:
@@ -1135,12 +1143,16 @@ def _is_command(prompt):
     return prompt.startswith(COMMAND_PREFIXES)
 
 
+def _is_short(terms, prompt):
+    return len(terms) < 3 and not UNSPACED_RUN.search(prompt)
+
+
 def _prompt_context(index, prompt, terms, host, config, session):
     results = search(index, prompt, top=min(3, config["top"]), host=host)
     # The tier is chosen on all results; skills this session already saw are only left out of the text.
     shown, printed = set(session["shown"]), session["shown"]
     named = [r for r in results if r["named"]]
-    if len(terms) < 3:
+    if _is_short(terms, prompt):
         # One or two words are too little for rare terms, candidates or a reminder; a full name is enough.
         return _strong_suggestion(named, shown, printed) if named else None
     language = prompt_language(index, prompt)

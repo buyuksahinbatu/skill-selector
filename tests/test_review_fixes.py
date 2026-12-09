@@ -71,7 +71,7 @@ class ReviewFixTests(SelectorCase):
         candidate = patch.object(self.s, "_candidate_suggestion", wraps=self.s._candidate_suggestion)
         with patch.object(self.s, "_prompt_reminder", wraps=self.s._prompt_reminder) as reminder, \
                 candidate as candidates:
-            for prompt in ("zephyr ledger", "quartz data", "dosyayı biçimlendir", "生成报告", "ledger"):
+            for prompt in ("zephyr ledger", "quartz data", "dosyayı biçimlendir", "报告", "ledger"):
                 with self.subTest(prompt=prompt):
                     self.assertIsNone(self.ask(prompt))
             reminder.assert_not_called()
