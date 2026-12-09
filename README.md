@@ -67,7 +67,7 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 - **Antigravity:** the hook acts only at the start of a user turn, not on every model call within it.
 - **Below 50 skills** the host's own list is complete, so the hooks stay silent.
 
-Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): 4.3% of follow-up prompts got a hint, down from 34% in 0.1.0.
+Measured on 1,500 real prompts from the author's own history (mostly Turkish, 3,785 skills installed): 4.4% of follow-up prompts got a hint, down from 34% in 0.1.0.
 
 Turn all per-prompt hints off, the reminder included, with `SKILL_SELECTOR_HOOK=off` or with `"hook_suggestions": false` in `~/.skill-selector/config.json`. Turn only the non-English reminder off with `"hook_reminders": false`. Headless or scripted runs can set `SKILL_SELECTOR_HOOK=off` to silence per-prompt hints.
 
