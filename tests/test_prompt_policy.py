@@ -8,7 +8,7 @@ from helpers import SelectorCase, write_skill
 from test_hooks import SUGGESTION_PREFIX, TURKISH_PROMPT
 from test_sessions import EIGHT_WORDS, SEVEN_WORDS
 
-REMINDER = "[skill-selector] Before any other tool call"
+REMINDER = "[skill-selector] This prompt is not in English"
 PAIR = (("zephyr-alpha", "zephyr alpha ledger tool"), ("zephyr-beta", "zephyr beta ledger tool"))
 
 

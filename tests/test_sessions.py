@@ -10,7 +10,7 @@ from corpus_gen import TARGETS, generate_corpus, write_targets
 from helpers import SelectorCase, write_skill
 from test_hooks import SUGGESTION_PREFIX, TURKISH_PROMPT
 
-REMINDER = "Before any other tool call"
+REMINDER = "This prompt is not in English"
 SEVEN_WORDS = "bu işi bugün bitirip bana özet gönder"
 EIGHT_WORDS = "bu işi bugün bitirip bana kısa özet gönder"
 DAY = 86400

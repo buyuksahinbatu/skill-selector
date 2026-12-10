@@ -46,7 +46,7 @@ class HookTests(SelectorCase):
         generate_corpus(self.root, n=50)
         write_skill(self.root, "fixture", "")
         context = self.s.hook_session_start(self.env, {})
-        self.assertIn("Before starting a non-trivial task", context)
+        self.assertIn("When a task needs specialized know-how", context)
         self.assertIn("translate non-English requests", context)
 
     def test_session_start_long_path_keeps_full_text(self):
@@ -55,7 +55,7 @@ class HookTests(SelectorCase):
         for path in (LONG_SCRIPT_PATH, "/nested" * 100 + LONG_SCRIPT_PATH):
             with self.subTest(path=path), patch.object(self.s, "_raw_script_path", return_value=path):
                 context = self.s.hook_session_start(self.env, {})
-                self.assertIn("Before starting a non-trivial task", context)
+                self.assertIn("When a task needs specialized know-how", context)
                 self.assertIn(path, context)
 
     def test_session_start_timeout_keeps_old_index(self):
@@ -148,7 +148,7 @@ class HookTests(SelectorCase):
         hook = json.loads(text)["hookSpecificOutput"]
         self.assertEqual(hook["hookEventName"], "UserPromptSubmit")
         context = hook["additionalContext"]
-        self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
+        self.assertTrue(context.startswith("[skill-selector] This prompt is not in English"))
         self.assertIn("This prompt is not in English", context)
         self.assertIn("python3 %s search '<3-6 English keywords for the task>'" % shlex.quote(str(SCRIPT)), context)
         # The cap excludes the script path, whose length depends on where the plugin is installed.
@@ -177,16 +177,17 @@ class HookTests(SelectorCase):
         for path in ("/selector.py", "/" + "nested/" * 43 + "selector.py", LONG_SCRIPT_PATH):
             with self.subTest(path=path), patch.object(self.s, "_raw_script_path", return_value=path):
                 context = self.s.hook_user_prompt(self.env, payload)
-                self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
+                self.assertTrue(context.startswith("[skill-selector] This prompt is not in English"))
                 self.assertEqual(len(context.splitlines()), 1)
                 self.assertIn(path, context)
                 self.assertNotIn("quartz-", context)
                 self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
 
-    def test_reminder_mentions_follow_ups(self):
+    def test_reminder_is_conditional(self):
         self.prepare(300)
         context = self.s.hook_user_prompt(self.env, {"prompt": TURKISH_PROMPT})
-        self.assertTrue(context.endswith("follow-ups on a task you already searched for."))
+        self.assertIn("If the task needs specialized know-how", context)
+        self.assertNotIn("Before any other tool call", context)
 
     def test_reminder_lists_weak_matches(self):
         name = "zephyr-ledger-reconciler"
@@ -195,7 +196,7 @@ class HookTests(SelectorCase):
         directory = write_skill(self.root, name, description)
         self.prepare(300)
         context = self.s.hook_user_prompt(self.env, {"prompt": TURKISH_PROMPT})
-        self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
+        self.assertTrue(context.startswith("[skill-selector] This prompt is not in English"))
         # Only results that carry a skill's full name are listed; this one shares rare words only.
         self.assertEqual(context.splitlines()[1:], [])
         self.assertNotIn(name, context)
@@ -222,7 +223,7 @@ class HookTests(SelectorCase):
         self.prepare(300)
         prompt = "bu işi bugün bitirip bana kısa bir özet gönderir misin lütfen"
         context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
-        self.assertTrue(context.startswith("[skill-selector] Before any other tool call, run: "))
+        self.assertTrue(context.startswith("[skill-selector] This prompt is not in English"))
         self.assertEqual(len(context.splitlines()), 1)
 
     def test_no_reminder_for_english_prompts(self):
@@ -257,7 +258,7 @@ class HookTests(SelectorCase):
                        "ouvre le formulaire dans chrome", "ajusta una de las tablas"):
             with self.subTest(prompt=prompt):
                 context = self.s.hook_user_prompt(self.env, {"prompt": prompt})
-                self.assertIn("Before any other tool call", context)
+                self.assertIn("This prompt is not in English", context)
                 self.assertLessEqual(self.s._length_without_script_path(context), self.s.REMINDER_MAX_CHARS)
         # Round 5: prompts of one or two tokens only get a suggestion for a skill they name in full.
         for prompt in ("dosyayı biçimlendir", "报告",

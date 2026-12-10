@@ -97,7 +97,7 @@ class HostSearchTests(SelectorCase):
                         patch.object(self.s, "_raw_script_path", return_value=path):
                     start = self.s.hook_session_start(self.env, {}, host=host)
                     self.assertIn("search '<3-6 English keywords>' --host %s (" % host, start)
-                    self.assertIn("Before starting a non-trivial task", start)
+                    self.assertIn("When a task needs specialized know-how", start)
                     self.assertLessEqual(self.s._length_without_script_path(start), self.s.SESSION_MAX_CHARS)
                     reminder = self.s.hook_user_prompt(self.env, {"prompt": TURKISH_PROMPT}, host=host)
                     command = "search '<3-6 English keywords for the task>' --host %s and" % host

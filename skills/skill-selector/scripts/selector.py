@@ -1059,10 +1059,9 @@ def hook_session_start(env, payload, host=None):
         return None
     summary = "[skill-selector] %d skills indexed from %d sources." % (index["count"], len(index["sources"]))
     command = _script_command("<3-6 English keywords>", host)
-    context = (summary + " Before starting a non-trivial task, if no skill in your list clearly fits, "
-               "search all installed skills first: " + command + " (translate non-English requests into "
-               "English keywords), then load the best match by reading its SKILL.md. "
-               "Do this before exploring files or asking questions.")
+    context = (summary + " When a task needs specialized know-how and no skill in your list fits, "
+               "search all installed skills: " + command + " (translate non-English requests into "
+               "English keywords), then read the best match's SKILL.md. Routine work needs no search.")
     if _length_without_script_path(context) > SESSION_MAX_CHARS:
         context = summary + " When no listed skill fits, run " + command + " and read the best match."
     return context if _length_without_script_path(context) <= SESSION_MAX_CHARS else None
@@ -1070,10 +1069,9 @@ def hook_session_start(env, payload, host=None):
 
 def _prompt_reminder(host=None):
     command = _script_command("<3-6 English keywords for the task>", host)
-    reminder = ("[skill-selector] Before any other tool call, run: " + command
-                + " and read the SKILL.md of the best match if one fits. This prompt is not in English, "
-                "so it could not be matched to a skill automatically. Skip only greetings, status questions "
-                "and follow-ups on a task you already searched for.")
+    reminder = ("[skill-selector] This prompt is not in English, so it was not matched to a skill. "
+                "If the task needs specialized know-how your skill list does not cover, run: " + command
+                + " and read the SKILL.md of the best match.")
     return reminder if _length_without_script_path(reminder) <= REMINDER_MAX_CHARS else None
 
 

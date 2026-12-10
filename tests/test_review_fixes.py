@@ -11,7 +11,7 @@ from corpus_gen import generate_corpus, write_targets
 from helpers import SCRIPT, SelectorCase, write_skill
 from test_hooks import LONG_SCRIPT_PATH, SUGGESTION_PREFIX
 
-REMINDER = "[skill-selector] Before any other tool call"
+REMINDER = "[skill-selector] This prompt is not in English"
 PAIR = (("zephyr-alpha", "zephyr alpha ledger tool"), ("zephyr-beta", "zephyr beta ledger tool"))
 QUARTZ = tuple(("quartz-" + kind, "Inspect quartz sensor data and review graded sample files.")
                for kind in ("meter", "monitor", "probe"))

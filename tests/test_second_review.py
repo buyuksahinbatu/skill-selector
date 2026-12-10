@@ -7,7 +7,7 @@ from unittest.mock import patch
 from corpus_gen import generate_corpus, write_targets
 from helpers import SelectorCase, write_skill
 
-REMINDER = "[skill-selector] Before any other tool call"
+REMINDER = "[skill-selector] This prompt is not in English"
 SUGGESTION_PREFIX = "[skill-selector] Possibly relevant"
 UNSAFE = {"Cc", "Cf", "Zl", "Zp", "Cs"}
 
