@@ -92,7 +92,7 @@ def tokenize(text):
     return [stem(t) for t in re.findall(r"[^\W_]+", text) if len(t) >= 2 and t not in STOPWORDS]
 
 
-INDEX_VERSION = 8
+INDEX_VERSION = 9
 INDEX_MAX_AGE_S = 86400
 SKILL_MAX_BYTES = 1024 * 1024
 # Project skills are read again on every call, so less of each file is read.
@@ -112,6 +112,7 @@ PLAIN_FOLDER = re.compile(r"[A-Za-z0-9._:@+-]{1,64}\Z")
 # Hosts cut descriptions at about this length, so words after it do not count for matching either.
 DESCRIPTION_TERM_CHARS = 1536
 BODY_CHARS = 2000
+YAML_TRUE = re.compile(r"""\s*["']?true["']?\s*(?:\s#.*)?\Z""", re.IGNORECASE)
 MAX_DEPTH = 4
 WEIGHTS = {"name": 3, "description": 2, "body": 1}
 DEFAULT_CONFIG = {"extra_roots": [], "exclude_sources": [], "hook_suggestions": True,
@@ -352,8 +353,10 @@ def _check_deadline(deadline):
         raise TimeoutError()
 
 
-def _load_skill(path, source, problems, *, include_selector=False, local=False):
+def _load_skill(path, source, problems, *, include_selector=False, local=False, folder=None):
     # Reads and checks one SKILL.md. Terms are added by _add_terms, only for entries the index keeps.
+    # folder is the name to use when the frontmatter has none.
+    folder = folder or path.parent.name
     limit = PROJECT_SKILL_MAX_BYTES if local else SKILL_MAX_BYTES
     try:
         if _unsafe(str(path) + str(path.resolve())):
@@ -379,13 +382,13 @@ def _load_skill(path, source, problems, *, include_selector=False, local=False):
     meta, body = parse_frontmatter(text)
     if not meta:
         problems.append(_problem(path, "no-frontmatter"))
-    name = meta.get("name") or path.parent.name
+    name = meta.get("name") or folder
     if not SAFE_NAME.match(name):
         # Names reach the model's context; anything but a plain identifier could carry instructions.
-        if not SAFE_NAME.match(path.parent.name):
+        if not SAFE_NAME.match(folder):
             problems.append(_problem(path, "unsafe-name"))
             return None
-        name = path.parent.name
+        name = folder
     if not include_selector and _is_selector_copy(name, path.parent):
         return None
     if local and name.lower().rpartition(":")[2] == "skill-selector":
@@ -396,7 +399,8 @@ def _load_skill(path, source, problems, *, include_selector=False, local=False):
     description = " ".join(description.split())
     return {"name": name, "description": description, "path": str(path), "dir": str(path.parent),
             "source": source, "hash": hashlib.sha256(raw).hexdigest(), "mtime_ns": stat.st_mtime_ns,
-            "size": stat.st_size, "body": body[:BODY_CHARS]}
+            "size": stat.st_size, "body": body[:BODY_CHARS],
+            "user_only": bool(YAML_TRUE.match(meta.get("disable-model-invocation", "")))}
 
 
 def _is_selector_copy(name, directory):
@@ -423,7 +427,7 @@ def _read_skill(path, source, problems, *, include_selector=False):
 
 ENTRY_TYPES = {"name": str, "description": str, "path": str, "dir": str, "source": str, "hash": str,
                "mtime_ns": int, "size": int, "tf": dict, "dl": int, "nd_terms": list, "name_tokens": list,
-               "plain_path": bool}
+               "plain_path": bool, "user_only": bool}
 
 
 def _reusable(previous):
@@ -499,6 +503,22 @@ def _skill_dirs(root, max_depth, problems, deadline=None, parking=False, boundar
             problems.append(_problem(directory, "unreadable"))
 
 
+def _parked_links(env, deadline):
+    # Parking a link leaves its target where it is, and that can be outside every indexed folder.
+    # Yields (source, root the link was in, target, name of the link).
+    for entry in load_manifest(env)["entries"]:
+        _check_deadline(deadline)
+        if not isinstance(entry, dict) or entry.get("kind") != "link":
+            continue
+        try:
+            original, _ = _check_park_paths(env, entry)
+            target = Path(os.path.realpath(original.parent / entry["link_target"]))
+            if (target / "SKILL.md").is_file():
+                yield "parked", dict(_user_roots(env))[entry["source"]], target, original.name
+        except PARK_ERRORS:
+            continue
+
+
 def discover(env, deadline=None, *, for_listing=False, previous=None, installed_only=False):
     _check_deadline(deadline)
     entries, problems = [], []
@@ -509,12 +529,17 @@ def discover(env, deadline=None, *, for_listing=False, previous=None, installed_
     if for_listing:
         listing_sources = HOST_LISTING_SOURCES["claude"] | HOST_LISTING_SOURCES["codex"]
         roots = [(source, root) for source, root in roots if source.split(":")[0] in listing_sources]
-    for source, root in roots:
+    walks = [(source, root, None, None) for source, root in roots]
+    if any(source == "parked" for source, _ in roots):
+        # Last, so that a target some other source holds is listed there.
+        walks.extend(_parked_links(env, deadline))
+    for source, root, target, link in walks:
         scope = source if for_listing else None
-        author_root = _author_root(env, source, root)
+        author_root = Path(target.anchor) if target else _author_root(env, source, root)
         root_path, real_root = str(root.absolute()), os.path.realpath(root)
         # Parked trees carry one extra directory for the original source.
-        for directory in _skill_dirs(root, MAX_DEPTH + (source == "parked"), problems, deadline):
+        depth = MAX_DEPTH + (source == "parked")
+        for directory in [target] if target else _skill_dirs(root, depth, problems, deadline):
             path = directory / "SKILL.md"
             real = os.path.realpath(path)
             path_key = (scope, real)
@@ -522,7 +547,7 @@ def discover(env, deadline=None, *, for_listing=False, previous=None, installed_
                 continue
             seen_paths.add(path_key)
             # Links between folders are normal here, but none may turn a credentials file into a skill.
-            if real != real_root + str(path)[len(root_path):] and _secret_target(real, real_root):
+            if (target or real != real_root + str(path)[len(root_path):]) and _secret_target(real, real_root):
                 problems.append(_problem(path, "links-to-secret"))
                 continue
             skill = reusable.get((str(path), source))
@@ -533,7 +558,7 @@ def discover(env, deadline=None, *, for_listing=False, previous=None, installed_
                 if _is_selector_copy(skill["name"], directory):
                     continue
             else:
-                skill = _load_skill(path, source, problems, include_selector=for_listing)
+                skill = _load_skill(path, source, problems, include_selector=for_listing, folder=link)
                 if skill is None:
                     continue
             if source.startswith("codex-plugin:"):
@@ -642,13 +667,13 @@ def _all_skills(env, index):
     return index
 
 
-def _write_json(destination, data):
+def _write_json(destination, data, ensure_ascii=False):
     path = None
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, encoding="utf-8", delete=False) as out:
             path = Path(out.name)
-            json.dump(data, out, ensure_ascii=False, separators=(",", ":"))
+            json.dump(data, out, ensure_ascii=ensure_ascii, separators=(",", ":"))
         os.replace(path, destination)
     finally:
         if path is not None:
@@ -723,7 +748,7 @@ def _priority(source):
         return len(SOURCE_PRIORITY)
 
 
-def search(index, query, top=3, host=None):
+def search(index, query, top=3, host=None, for_hint=False):
     if index["avgdl"] == 0:
         return []
     terms = set(tokenize(query))
@@ -753,7 +778,9 @@ def search(index, query, top=3, host=None):
     shown = []
     # A group ranks by its best copy. With a host, the copy installed for that host is shown instead.
     # An installed copy always wins over the project's, even when only the project's text matched.
-    for copies in list(groups.values())[:max(0, top)]:
+    for copies in groups.values():
+        if len(shown) >= top:
+            break
         best = copies[0]
         if all(r.get("local") for r in copies):
             copies = copies + [dict(s, score=0, strong=False, named=False) for s in index["skills"]
@@ -763,6 +790,12 @@ def search(index, query, top=3, host=None):
             pick = installed[0] if host is None else min(installed, key=lambda r: _host_rank(r["source"], host))
             best = dict(pick, score=best["score"], strong=any(r["strong"] for r in copies),
                         named=any(r["named"] for r in copies))
+        if for_hint and (best["user_only"] or min(
+                [best] + [s for s in index["skills"] if s["name"] == _group(best) and not s.get("local")],
+                key=lambda s: _host_rank(s["source"], host))["user_only"]):
+            # Only the user may start this skill, so its place goes to the next one. The host's own copy decides
+            # even when its text did not match.
+            continue
         best["also"] = sorted({r["source"] for r in copies if r["source"] != best["source"]},
                               key=lambda source: (_priority(source), source))
         best["score"] = round(best["score"], 4)
@@ -1117,6 +1150,9 @@ PROJECT_COMMAND_SCAN_S = 3.0
 SESSION_SHOWN_MAX = 200
 SESSION_MAX_AGE_S = 7 * 86400
 SESSION_PRUNE_S = 0.5
+# The names tempfile gives in _write_json. No write takes this long; a hook has seconds.
+TEMPORARY_FILE = re.compile(r"tmp[a-z0-9_]{8}\Z")
+TEMPORARY_MAX_AGE_S = 86400
 FOLLOW_UP_REMINDER_WORDS = 8
 # Words inside links, file paths and paste placeholders say nothing about the task.
 PROMPT_URL = re.compile(r"https?://\S+")
@@ -1278,6 +1314,30 @@ def _prune_sessions(env, deadline):
         pass
 
 
+def _remove_temporary_files(env, deadline):
+    # A hook killed while writing leaves its temporary file behind. Those in sessions/ go with the old sessions.
+    cutoff = time.time() - TEMPORARY_MAX_AGE_S
+    parked = manifest_path(env).parent
+    for folder in (env.state_dir,) if os.path.islink(parked) else (env.state_dir, parked):
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if time.monotonic() >= deadline:
+                        return
+                    try:
+                        if (TEMPORARY_FILE.match(entry.name) and entry.is_file(follow_symlinks=False)
+                                and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                            with open(entry.path, "rb") as stream:
+                                start = stream.read(3)
+                            # Every file written here starts with its version, so another program's file is kept.
+                            if start in (b"", b'{"v'):
+                                os.unlink(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
 def hook_session_start(env, payload, host=None):
     deadline = time.monotonic() + INDEX_TIMEBOX_S
     path = _session_path(env, host, payload)
@@ -1287,7 +1347,9 @@ def hook_session_start(env, payload, host=None):
             path.unlink()
         except OSError:
             pass
-    _prune_sessions(env, min(deadline, time.monotonic() + SESSION_PRUNE_S))
+    prune_deadline = min(deadline, time.monotonic() + SESSION_PRUNE_S)
+    _prune_sessions(env, prune_deadline)
+    _remove_temporary_files(env, prune_deadline)
     try:
         index = build_index(env, deadline=deadline)
     except TimeoutError:
@@ -1418,7 +1480,7 @@ def _hint_matches(results, language):
 def _prompt_context(index, installed, prompt, terms, host, config, session):
     # index is installed plus the project's skills, or the same object when the project has none.
     top = min(3, config["top"])
-    results = search(index, prompt, top=top, host=host)
+    results = search(index, prompt, top=top, host=host, for_hint=True)
     # The tier is chosen on all results; skills this session already saw are only left out of the text.
     shown, printed = set(session["shown"]), session["shown"]
     # Judged once, with the project's words: they are known here, and a prompt that uses them can be English.
@@ -1427,7 +1489,7 @@ def _prompt_context(index, installed, prompt, terms, host, config, session):
     if (index is not installed and installed["count"] >= MIN_SKILLS_FOR_HOOK
             and all(r.get("local") for r in matches)):
         # Project skills can take every place or make a word common, so installed skills are also judged alone.
-        own = search(installed, prompt, top=top, host=host)
+        own = search(installed, prompt, top=top, host=host, for_hint=True)
         matches = (_hint_matches(own, language)[:max(1, top - len(matches))] + matches)[:top]
     if matches:
         return _strong_suggestion(matches, shown, printed)
@@ -1538,7 +1600,12 @@ def manifest_path(env):
     return env.state_dir / "parked/manifest.json"
 
 
+# Python before 3.13 raises RuntimeError for a circular link.
+PARK_ERRORS = (OSError, ValueError, RuntimeError)
+
+
 def _read_manifest(env):
+    # The entries are not checked here. Nothing may use the paths of one that fails _check_park_paths.
     try:
         data = json.loads(manifest_path(env).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1547,8 +1614,6 @@ def _read_manifest(env):
         raise ValueError("invalid parking manifest") from None
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("entries"), list):
         raise ValueError("invalid parking manifest")
-    for entry in data["entries"]:
-        _check_park_paths(env, entry)
     return data
 
 
@@ -1560,7 +1625,48 @@ def load_manifest(env):
 
 
 def save_manifest(env, manifest):
-    _write_json(manifest_path(env), manifest)
+    # In ASCII, so that a damaged entry with text UTF-8 cannot hold is kept as well. The version comes first,
+    # also after an edit by hand: _remove_temporary_files looks for it.
+    _write_json(manifest_path(env), {"version": 1, **manifest}, ensure_ascii=True)
+
+
+def _check_entries(env, entries):
+    # The entries that are safe to use, and a refusal for each of the others.
+    usable, damaged = [], []
+    for entry in entries:
+        try:
+            _check_park_paths(env, entry)
+            usable.append(entry)
+        except PARK_ERRORS as exc:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            damaged.append({"name": _clean(name, NAME_DISPLAY_CHARS) if isinstance(name, str) else "?",
+                            "reason": "damaged-entry: " + _display_path(str(exc))})
+    return usable, damaged
+
+
+def _holds(entries, original_path):
+    return any(isinstance(e, dict) and e.get("original_path") == original_path for e in entries)
+
+
+def _in_place(env, entry):
+    # Whether the skill is in its own folder and there is no parked copy: a park stopped before the move, or
+    # an unpark stopped after it. Such an entry can go. Any doubt means no.
+    try:
+        original, parked = _check_park_paths(env, entry)
+        if entry["kind"] == "link":
+            return os.readlink(original) == entry["link_target"]
+        if original.is_symlink() or not (original / "SKILL.md").is_file():
+            return False
+    except PARK_ERRORS:
+        return False
+    try:
+        # Not lexists, which also says no when the parked copy cannot be looked up.
+        os.lstat(parked)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 @contextmanager
@@ -1587,7 +1693,9 @@ def _parking_lock(env):
 def _check_park_paths(env, entry):
     if not isinstance(entry, dict) or entry.get("source") not in PARKABLE_SOURCES:
         raise ValueError("invalid parking source")
-    if not all(isinstance(entry.get(k), str) for k in ("rel", "name", "original_path")):
+    if (not all(isinstance(entry.get(k), str) for k in ("rel", "name", "original_path"))
+            or not isinstance(entry.get("parked_with", ""), str)
+            or SURROGATES.search(json.dumps(entry, ensure_ascii=False))):
         raise ValueError("invalid parking entry")
     rel = Path(entry["rel"])
     if not rel.parts or rel.is_absolute() or ".." in rel.parts:
@@ -1610,7 +1718,7 @@ def _check_park_paths(env, entry):
 
 
 def plan_park(env, names, source=None, keep=None):
-    entries = _read_manifest(env)["entries"]
+    entries = [e for e in _read_manifest(env)["entries"] if not _in_place(env, e)]
     active = {label for label, _ in iter_roots(env) if label in PARKABLE_SOURCES}
     candidates = []
     symlinked = []
@@ -1659,7 +1767,8 @@ def plan_park(env, names, source=None, keep=None):
         if not matches:
             if name in self_names:
                 reason = "self"
-            elif any(e["name"] == name and source in (None, e["source"]) for e in entries):
+            elif any(isinstance(e, dict) and e.get("name") == name and source in (None, e.get("source"))
+                     for e in entries):
                 reason = "already-parked"
             elif any(s["name"] == name and source in (None, s["source"]) for s in symlinked):
                 reason = "symlinked-root"
@@ -1671,7 +1780,7 @@ def plan_park(env, names, source=None, keep=None):
             reason = "ambiguous"
         else:
             action = matches[0]
-            if any(e["original_path"] == action["original_path"] for e in entries):
+            if _holds(entries, action["original_path"]):
                 reason = "already-parked"
             elif action["parked_path"] and os.path.lexists(action["parked_path"]):
                 reason = "destination-exists"
@@ -1700,7 +1809,7 @@ def apply_park(env, actions, failures=None):
         return completed
     with _parking_lock(env):
         manifest = _read_manifest(env)
-        entries = manifest["entries"]
+        entries = manifest["entries"] = [e for e in manifest["entries"] if not _in_place(env, e)]
         dir_targets = {Path(a["original_path"]).resolve(): a["original_path"] for a in actions if a["kind"] == "dir"}
         link_targets = {a["original_path"]: Path(a["original_path"]).resolve() for a in actions if a["kind"] == "link"}
         blocked_targets = set()
@@ -1709,7 +1818,7 @@ def apply_park(env, actions, failures=None):
             target = link_targets.get(str(original)) or original.resolve()
             try:
                 original, parked = _check_park_paths(env, action)
-                if any(e["original_path"] == str(original) for e in entries):
+                if _holds(entries, str(original)):
                     raise ValueError("already-parked")
                 if action["kind"] == "dir":
                     if os.path.lexists(parked):
@@ -1735,7 +1844,7 @@ def apply_park(env, actions, failures=None):
                     raise
                 entries.append(entry)
                 completed.append(entry)
-            except (OSError, ValueError) as exc:
+            except PARK_ERRORS as exc:
                 if action["kind"] == "link":
                     blocked_targets.add(target)
                 failure = {"name": action["name"], "reason": str(exc)}
@@ -1754,27 +1863,31 @@ def unpark(env, names=None, all_entries=False):
     with _parking_lock(env):
         manifest = _read_manifest(env)
         entries = manifest["entries"]
-        selected = [e for e in entries if all_entries or e["name"] in names]
+        usable, damaged = _check_entries(env, entries)
+        selected = [e for e in usable if all_entries or e["name"] in names]
         group_dirs = {e["original_path"] for e in selected if e["kind"] == "dir"}
-        selected.extend(e for e in entries if e.get("parked_with") in group_dirs and e not in selected)
+        selected.extend(e for e in usable if e.get("parked_with") in group_dirs and e not in selected)
+        refusals.extend(r for r in damaged if all_entries or r["name"] in names)
         for name in names:
-            if not any(e["name"] == name for e in selected):
+            if not any(e["name"] == name for e in selected + refusals):
                 refusals.append({"name": name, "reason": "not-parked"})
         for entry in sorted(selected, key=lambda e: e["kind"] == "link"):
-            original, parked = _check_park_paths(env, entry)
             try:
-                if os.path.lexists(original):
-                    raise ValueError("original-exists")
-                if entry["kind"] == "dir" and (parked.is_symlink() or not parked.is_dir()):
-                    raise ValueError("parked-copy-missing")
-                if entry.get("parked_with") and any(e["original_path"] == entry["parked_with"] for e in entries):
-                    raise ValueError("original-exists" if os.path.lexists(entry["parked_with"]) else "parked-copy-missing")
-                original.parent.mkdir(parents=True, exist_ok=True)
-                if entry["kind"] == "dir":
-                    _rename_skill(parked, original)
-                else:
-                    os.symlink(entry["link_target"], original)
-            except (OSError, ValueError) as exc:
+                original, parked = _check_park_paths(env, entry)
+                if not _in_place(env, entry):
+                    if os.path.lexists(original):
+                        raise ValueError("original-exists")
+                    if entry["kind"] == "dir" and (parked.is_symlink() or not parked.is_dir()):
+                        raise ValueError("parked-copy-missing")
+                    if entry.get("parked_with") and _holds(entries, entry["parked_with"]):
+                        raise ValueError("original-exists" if os.path.lexists(entry["parked_with"])
+                                         else "parked-copy-missing")
+                    original.parent.mkdir(parents=True, exist_ok=True)
+                    if entry["kind"] == "dir":
+                        _rename_skill(parked, original)
+                    else:
+                        os.symlink(entry["link_target"], original)
+            except PARK_ERRORS as exc:
                 refusals.append({"name": entry["name"], "reason": str(exc)})
                 continue
             entries.remove(entry)
@@ -1789,15 +1902,21 @@ def _print_refusals(refusals, stdout):
 
 
 def _park_command(args, env, parser, stdout):
+    entries, damaged = _check_entries(env, _read_manifest(env)["entries"])
     if args.command == "parked":
-        entries = _read_manifest(env)["entries"]
+        entries = [e for e in entries if not _in_place(env, e)]
         if args.json:
             print(json.dumps(entries, ensure_ascii=False), file=stdout)
         else:
             for entry in entries:
-                print("{name}  [{source}]  {kind}  {parked_at}".format(**entry), file=stdout)
+                print("{name}  [{source}]  {kind}  {parked_at}".format(**dict({"parked_at": "-"}, **entry)),
+                      file=stdout)
             print("%d parked" % len(entries), file=stdout)
-        return 0
+        _print_refusals(damaged, sys.stderr if args.json else stdout)
+        return int(bool(damaged))
+    if damaged:
+        print("note: damaged entries in manifest.json left alone: %d; the parked command lists them" % len(damaged),
+              file=sys.stderr)
     if args.command == "park":
         if args.keep is not None and (not args.source or args.names):
             parser.error("--keep requires --source and cannot be combined with names")
@@ -1817,7 +1936,7 @@ def _park_command(args, env, parser, stdout):
     for action in actions:
         note = ""
         if verb == "would park" and action["kind"] == "link":
-            note = " (link only; target %s stays listed where it lives)" % action["link_target"]
+            note = " (link only; target %s stays listed if a host reads its folder)" % action["link_target"]
         print("%s %s  [%s]  %s%s" % (verb, action["name"], action["source"], action["original_path"], note),
               file=stdout)
     _print_refusals(refusals, stdout)
@@ -2045,7 +2164,7 @@ def main(argv=None, env=None, stdin=None, stdout=None):
     if args.command in ("park", "unpark", "parked"):
         try:
             return _park_command(args, env, parser, stdout)
-        except (OSError, ValueError) as exc:
+        except PARK_ERRORS as exc:
             # The message can hold a file name that came with a skill.
             print(_display_path(str(exc)), file=stdout)
             return 1

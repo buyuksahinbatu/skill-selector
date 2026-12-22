@@ -338,3 +338,69 @@ class HookTests(SelectorCase):
             self.assertEqual(row["timeout"], timeout)
             self.assertEqual(row["type"], "command")
             self.assertTrue(row["command"].endswith(" hook " + event))
+
+    def user_only(self, root, name, description, value="true", key="disable-model-invocation"):
+        return write_skill(root, name, "", raw_frontmatter="---\nname: %s\ndescription: %s\n%s: %s\n---"
+                           % (name, description, key, value))
+
+    def test_user_only_skill_is_not_suggested(self):
+        name, description, prompt = TARGETS[0]
+        self.prepare(300)
+        self.assertIn(name, self.s.hook_user_prompt(self.env, {"prompt": prompt}))
+        for value, hidden in (("true", True), ("True", True), ("TRUE", True), ('"true"', True), ("'true'", True),
+                              ("true  # started by hand", True), ('"true" # by hand', True), ("\n  true", True),
+                              ("true#x", False), ("false", False), ('"false"', False), ("", False),
+                              ("untrue", False)):
+            with self.subTest(value=value):
+                self.user_only(self.root, name, description, value, "Disable-Model-Invocation")
+                self.cli("index")
+                for config in ({}, {"hook_candidates": True}):
+                    (self.state / "config.json").write_text(json.dumps(config))
+                    for text in (prompt, name.replace("-", " ")):
+                        context = self.s.hook_user_prompt(self.env, {"prompt": text}) or ""
+                        self.assertEqual(name not in context, hidden, context)
+                rows = json.loads(self.cli("search", description, "--json")[1])
+                self.assertEqual(rows[0]["name"], name)
+                self.assertEqual(self.cli("show", name)[0], 0)
+
+    def test_user_only_skill_does_not_take_a_place_in_the_hint(self):
+        for number in range(3):
+            self.user_only(self.root, "quartz-manual-%d" % number, "calibrate quartz oscillator drift")
+        write_skill(self.root, "quartz-helper", "calibrate quartz oscillator drift in the lab")
+        self.prepare(300)
+        context = self.s.hook_user_prompt(self.env, {"prompt": "please calibrate the quartz oscillator drift"})
+        self.assertIn("quartz-helper", context)
+        self.assertNotIn("quartz-manual", context)
+
+    def test_user_only_copy_of_the_host_counts_when_another_host_matched(self):
+        self.prepare(300)
+        prompt = {"prompt": "please calibrate the quartz oscillator drift"}
+        write_skill(self.env.codex_home / "skills", "deploy", "calibrate quartz oscillator drift")
+        for value, hosts in (("false", ("claude", "codex")), ("true", ("codex",))):
+            self.user_only(self.root, "deploy", "ship it", value)
+            self.cli("index")
+            for host in ("claude", "codex"):
+                with self.subTest(value=value, host=host):
+                    context = self.s.hook_user_prompt(self.env, prompt, host) or ""
+                    self.assertEqual(". deploy " in context, host in hosts, context)
+
+    def test_project_copy_of_a_user_only_skill_is_not_suggested(self):
+        name, description, prompt = TARGETS[0]
+        self.prepare(300)
+        project = self.cwd / ".claude/skills"
+        # The project may not switch off an installed skill, nor stand in for one the user starts by hand.
+        self.user_only(project, name, description)
+        self.assertIn(name, self.s.hook_user_prompt(self.env, {"prompt": prompt}))
+        self.user_only(self.root, name, description)
+        write_skill(project, name, description)
+        self.cli("index")
+        self.assertNotIn(name, self.s.hook_user_prompt(self.env, {"prompt": prompt}) or "")
+
+    def test_user_only_project_skill_is_not_suggested(self):
+        self.prepare(300)
+        project = self.cwd / ".claude/skills"
+        prompt = {"prompt": "please calibrate the quartz oscillator drift"}
+        write_skill(project, "quartz", "calibrate quartz oscillator drift")
+        self.assertIn("quartz", self.s.hook_user_prompt(self.env, prompt))
+        self.user_only(project, "quartz", "calibrate quartz oscillator drift")
+        self.assertNotIn("quartz", self.s.hook_user_prompt(self.env, prompt) or "")

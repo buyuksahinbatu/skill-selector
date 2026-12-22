@@ -224,3 +224,81 @@ class SessionTests(SelectorCase):
                 patch.object(self.s.time, "monotonic", side_effect=[0.0] + [99.0] * 50):
             self.cli("hook", "session-start", payload="{}")
         self.assertTrue(old.exists())
+
+    def test_session_start_removes_stale_temporary_files(self):
+        self.prepare(50)
+        parked = self.state / "parked"
+        parked.mkdir()
+        outside = self.tmp / "tmpabcdefgh"
+        outside.write_text('{"version":8')
+        day_old = time.time() - 2 * DAY
+        stale, kept = [], []
+        for folder in (self.state, parked):
+            for name, text in (("tmpabcd_123", '{"version":8,"skills":[{"na'), ("tmp00000000", "")):
+                stale.append(folder / name)
+                stale[-1].write_text(text)
+            # Another name, another content, or a file that may still be in use.
+            for name, text in (("tmpabc", "{"), ("tmpabcdefgh.json", '{"version":8'), ("tmpABCDEFGH", '{"version":8'),
+                               ("tmpnotes_us", "my notes"), ("notes", "")):
+                kept.append(folder / name)
+                kept[-1].write_text(text)
+            for path in folder.iterdir():
+                if path.is_file():
+                    os.utime(path, (day_old, day_old))
+            fresh, link, directory = folder / "tmpfresh_00", folder / "tmplink_000", folder / "tmpfolder_0"
+            fresh.write_text('{"version":8')
+            hour_old = time.time() - 3600
+            os.utime(fresh, (hour_old, hour_old))
+            link.symlink_to(outside)
+            os.utime(link, (day_old, day_old), follow_symlinks=False)
+            directory.mkdir()
+            os.utime(directory, (day_old, day_old))
+            kept += [fresh, link, directory]
+        os.utime(outside, (day_old, day_old))
+        self.cli("hook", "session-start", payload="{}")
+        self.assertEqual([p for p in stale if os.path.lexists(p)], [])
+        self.assertEqual([p for p in kept + [outside] if not os.path.lexists(p)], [])
+
+    def test_stale_temporary_files_are_not_followed_through_a_link(self):
+        self.prepare(50)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        path = outside / "tmpabcdefgh"
+        path.write_text('{"version":1')
+        os.utime(path, (time.time() - 2 * DAY,) * 2)
+        (self.state / "parked").symlink_to(outside)
+        self.cli("hook", "session-start", payload="{}")
+        self.assertTrue(path.exists())
+
+    def test_removing_temporary_files_never_raises(self):
+        self.s._remove_temporary_files(self.env, time.monotonic() + 1)
+        self.prepare(50)
+        path = self.state / "tmpabcdefgh"
+        path.write_text("")
+        os.utime(path, (time.time() - 2 * DAY,) * 2)
+        self.s._remove_temporary_files(self.env, time.monotonic() - 1)
+        with patch.object(os, "unlink", side_effect=PermissionError):
+            self.s._remove_temporary_files(self.env, time.monotonic() + 1)
+        self.addCleanup(self.state.chmod, 0o700)
+        self.state.chmod(0)
+        self.s._remove_temporary_files(self.env, time.monotonic() + 1)
+        self.state.chmod(0o700)
+        self.assertTrue(path.exists())
+        self.s._remove_temporary_files(self.env, time.monotonic() + 1)
+        self.assertFalse(path.exists())
+
+    def test_temporary_file_of_a_killed_write_is_recognized(self):
+        self.prepare(50)
+        for write in (lambda: self.s.save_index(self.env, self.s.build_index(self.env)),
+                      # Edited by hand, a manifest can have its keys in another order.
+                      lambda: self.s.save_manifest(self.env, {"entries": [], "version": 1})):
+            # A killed process never reaches the clean-up in _write_json.
+            with patch.object(os, "replace", side_effect=KeyboardInterrupt), \
+                    patch.object(self.s.Path, "unlink"), self.assertRaises(KeyboardInterrupt):
+                write()
+        left = list(self.state.glob("tmp*")) + list(self.state.glob("parked/tmp*"))
+        self.assertEqual(len(left), 2)
+        for path in left:
+            os.utime(path, (time.time() - 2 * DAY,) * 2)
+        self.cli("hook", "session-start", payload="{}")
+        self.assertEqual([p for p in left if p.exists()], [])
