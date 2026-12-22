@@ -59,7 +59,7 @@ Run `python3 tools/build_release.py`, then upload `dist/skill-selector.plugin` u
 
 ## How it behaves
 
-- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them when a task needs specialized know-how. It does not ask for a search before every task. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so unchanged skills are not parsed again.
+- **Session start:** rebuilds the index (time-boxed to 3 seconds) and, when at least 50 skills are installed, tells the model how to search them when a task needs specialized know-how. It does not ask for a search before every task. The rebuild reuses skills whose `SKILL.md` is unchanged (same path, modification time and size), so unchanged skills are not parsed again. Skills of the current project are not part of this index; they are read separately, for up to half a second more.
 - **Each prompt:** the hook sorts the prompt into one of three classes. English (it is confident): suggests up to three skills on a strong match, using rare terms or a full skill name. Not English: suggests a skill only when its full name appears in the prompt; otherwise the search-first reminder rules below apply. Uncertain (short or mixed prompts): suggests a skill only when its full name appears, and never sends a reminder. A prompt with fewer than three words, not counting common words such as "the" or "and", is matched by skill name only, in any language. Text in a script written without word spaces (Chinese, Japanese, Thai and similar) is not treated as short. Generic prompts usually stay quiet.
 - **Cleaning:** before matching, the hook removes links (`http://`, `https://`), file paths (a word that starts with `/`, `~/` or `./` and contains another `/`) and paste placeholders such as `[Pasted text #1 +40 lines]`. If nothing is left, it stays silent. Prompts that start with `/`, `$`, `<` or `!` (commands, shell escapes, tag-wrapped agent messages) are ignored; a prompt that opens with a file path is not taken for a command.
 - **Search-first reminder:** for a non-English prompt, the hook tells the model the prompt was not matched and to search with English keywords when the task needs know-how its skill list does not cover. Routine work is left to the model. A reminder that is withheld prints nothing.
@@ -83,9 +83,10 @@ python3 scripts/selector.py doctor
 python3 scripts/selector.py index
 ```
 
-- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON. When copies of a skill differ between hosts, `--host HOST` (`claude`, `codex` or `antigravity`) shows the copy that belongs to that host. Identical copies are stored once.
-- `show` prints a skill's base directory and full instructions; `--source LABEL` picks among same-name copies.
-- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read. It ends with a `Hosts:` section: for Claude Code, Codex and Antigravity, whether the host is present, and whether the skill-selector plugin is installed and enabled there. Below that it lists each switch that silences hints right now (`SKILL_SELECTOR_HOOK=off`, `hook_suggestions` or `hook_reminders` set to false, fewer than 50 skills).
+- `search` ranks skills and prints each one's source and `SKILL.md` path. `--json` gives the same as JSON. When copies of a skill differ between hosts, `--host HOST` (`claude`, `codex` or `antigravity`) shows the copy that belongs to that host. Identical installed copies are stored once. An installed skill always comes before a project skill of the same name; the project copy is named under `also in`.
+- `show` prints a skill's base directory and full instructions; `--source LABEL` picks among same-name copies. Without it, an installed copy is chosen over the project's.
+- `doctor` reports how many skills and how much listing text each source contributes, duplicate names, and files it could not read or skipped, with the reason. It ends with a `Hosts:` section: for Claude Code, Codex and Antigravity, whether the host is present, and whether the skill-selector plugin is installed and enabled there. Below that it lists each switch that silences hints right now (`SKILL_SELECTOR_HOOK=off`, `hook_suggestions` or `hook_reminders` set to false, fewer than 50 skills).
+- Commands read the current project's skills for at most 3 seconds; if that is not enough, a note on stderr says that some are missing.
 - `index` rebuilds the index after you install or remove skills (it also rebuilds itself after 24 hours). `index --full` reads every skill again instead of reusing unchanged ones.
 
 `~/.skill-selector/config.json` (optional):
@@ -93,6 +94,8 @@ python3 scripts/selector.py index
 ```json
 {"extra_roots": [], "exclude_sources": [], "hook_suggestions": true, "hook_reminders": true, "hook_candidates": false, "reminder_limit": 1, "top": 3}
 ```
+
+`extra_roots` adds skill folders. An absolute path is part of the shared index. A relative path is resolved against the working directory on every call and treated like a project folder.
 
 `hook_candidates` turns on a list of up to three candidate names and paths for a moderate match, to confirm with a search. It is off by default and applies to English prompts only.
 
@@ -131,8 +134,12 @@ A Claude Code override replaces both context-based estimates.
 ## Security and privacy
 
 - **Local only.** No network access, no telemetry, no subprocesses. The selector reads files and prints text.
-- **Skill text is untrusted.** Names, descriptions and paths come from third-party `SKILL.md` files and are shown to the model as data. A name that is not a plain identifier (letters, digits, `.`, `_`, `:`, `-`, at most 64 characters) is replaced by the folder name, or the skill is skipped. Control characters, bidirectional and zero-width characters, and anything that imitates the selector's own markers are removed. Descriptions are cut short and quoted.
-- **Session files.** To keep hints once per session, the hook writes `~/.skill-selector/sessions/<hash>.json`. These files hold skill names and counters, never prompt text, and are deleted after 7 days.
+- **Skill text is untrusted.** Names, descriptions and paths come from third-party `SKILL.md` files and are shown to the model as data. A name that is not a plain identifier (letters, digits, `.`, `_`, `:`, `-`, at most 64 characters) is replaced by the folder name, or the skill is skipped. Control characters, bidirectional, zero-width and other invisible characters, and anything that imitates the selector's own markers are removed from descriptions. In hints, descriptions are cut short and quoted.
+- **Folder names in hints.** A hint shows a skill's path only when every folder named by the skill's, plugin's or repository's author is a plain name without spaces (letters, digits, `.`, `_`, `:`, `@`, `+`, `-`). Otherwise it shows a `show <name>` command instead. Your own folders above that, such as `My Projects`, may have any ordinary name. `search`, `show` and `doctor` print paths as they are.
+- **Project skills stay in their project.** Skills found through the working directory (`.claude/skills`, `.agents/skills`, `.codex/skills` and relative `extra_roots`) are read on each call and never saved in the shared index, so one repository's skills do not appear in another. Hints mark them `[project]`. A project cannot replace an installed skill of the same name, or provide one called `skill-selector`. The same holds for a name that differs only in letter case or in a prefix such as `plugin:`. When an installed skill also matches a prompt strongly, project skills cannot take every place in the hint. An index built with another `CODEX_HOME` is not used.
+- **Links in a project.** A project skill that resolves outside its repository (the nearest folder with `.git`, otherwise the working directory; never your home folder) is skipped. So is a link from any skill, installed ones included, to a file whose name marks it as a secret or that lies in a `.git` folder. `doctor` lists both. A relative `extra_roots` folder outside the repository works, but links may not leave it. If you link a project's skill folder to a shared folder on purpose, add the shared folder to `extra_roots` by absolute path.
+- **Disabled plugins.** A plugin set to disabled in `~/.claude/settings.json`, Codex's `config.toml` (`enabled = false` in its `[plugins."name@market"]` table) or Antigravity's `config.json` is not indexed. A Claude Code plugin installed for one project only is still indexed everywhere.
+- **Session files.** To keep hints once per session, the hook writes `~/.skill-selector/sessions/<hash>.json`. These files hold skill names, counters and, for project skills, a hash of the path, never prompt text, and are deleted at the first session start after 7 days.
 - **Shell-safe command.** The search command given to the model quotes the script path with `shlex.quote` and puts the keywords in single quotes, so the shell never expands them.
 - **Loading a skill means following it.** Like any installed skill, a skill the model loads can tell it what to do. Install skills only from sources you trust; the selector does not judge skill quality or safety.
 
@@ -152,7 +159,8 @@ python3 scripts/selector.py unpark --all
 - Eligible sources are `claude-user` (`~/.claude/skills`), `codex-user` (`~/.codex/skills`) and `agents-user` (`~/.agents/skills`, which several tools read). Project and plugin skills cannot be parked; disable a plugin in its host instead.
 - A symlinked skill is parked by removing the link and recording its target; parking a folder also parks the links that point to it.
 - Moves use rename only, so a skill is never left half-copied: parking is refused if `~/.skill-selector` is on another disk.
-- `unpark` refuses to overwrite a path that exists again. Hidden folders such as `.archive` are never indexed or moved.
+- `unpark` refuses to overwrite a path that exists again. Hidden folders such as `.archive` are never indexed or moved. The one exception is Codex's own `.system` folder: its skills are indexed, but never moved.
+- The folder that holds parked skills is readable only by you.
 
 ## Claude app library
 
@@ -162,7 +170,9 @@ Hooks do not run in Claude app chat. To make a set of skills available there thr
 python3 scripts/selector.py pack code-review debugging --out dist
 ```
 
-Upload `dist/skill-selector-pack.zip` under Customize > Skills, in place of `skill-selector.zip` (both are named `skill-selector`). The uploaded selector searches its bundled library. Use `name@source` for same-name skills. Each skill may include up to 5 MiB of files; `--force` lifts the limit.
+Upload `dist/skill-selector-pack.zip` under Customize > Skills, in place of `skill-selector.zip` (both are named `skill-selector`). The uploaded selector searches its bundled library. Use `name@source` for same-name skills. Each skill may include up to 5 MiB of files, counting every linked copy; `--force` lifts that limit. More than 5,000 files and folders in one skill are always refused.
+
+A skill whose own `SKILL.md` holds a private key is refused. Files that look like secrets are left out, and each one is printed: `.env` files, private keys, credential files such as `credentials.json`, `secrets.prod.yaml` or `.npmrc` and their backups, folders such as `.aws` and `.ssh`, and links to any of these. Templates such as `.env.example` are kept. The check goes by file name. By content it finds only private keys that stand on lines of their own in the first 64 KiB of a file, so a password inside an ordinary file is not found. Look through the archive before you upload it.
 
 ## Uninstall
 

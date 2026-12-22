@@ -1,7 +1,7 @@
 {
   "name": "skill-selector",
   "displayName": "Skill Selector",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Finds the right skill among hundreds: indexes every installed skill, suggests the best match for each task, loads only that one.",
   "logo": "assets/icon.png",
   "suggestedPrompts": [

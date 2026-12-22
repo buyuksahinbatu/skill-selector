@@ -177,8 +177,11 @@ class HookIoTests(SelectorCase):
                               (str(self.tmp / "missing"), False), (5, False)):
             with self.subTest(cwd=cwd):
                 self.cli("hook", "session-start", payload=json.dumps({"cwd": cwd}))
+                payload = json.dumps({"cwd": cwd, "prompt": "use the zephyr workspace tool"})
+                self.assertEqual("zephyr-workspace-tool" in self.cli("hook", "user-prompt", payload=payload)[1], expected)
+                # The saved index is shared by all projects.
                 names = {s["name"] for s in self.s.load_index(self.env)["skills"]}
-                self.assertEqual("zephyr-workspace-tool" in names, expected)
+                self.assertNotIn("zephyr-workspace-tool", names)
                 self.assertEqual(self.env.cwd, original)
 
     def test_prompt_and_last_user_input_keys(self):

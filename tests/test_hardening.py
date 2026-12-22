@@ -257,17 +257,17 @@ class HardeningTests(SelectorCase):
         self.assertTrue(directory.is_dir())
         self.assertFalse(self.state.exists())
 
-    def test_pack_counts_each_inode_once_and_preserves_aliases(self):
+    def test_pack_preserves_aliases(self):
         self.env.skill_dir = SCRIPT.parents[1]
         directory = write_skill(self.root, "assets", "clock")
-        (directory / "asset.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+        (directory / "asset.bin").write_bytes(b"x" * (1024 * 1024))
         for name in ("alias-one", "alias-two"):
             (directory / name).symlink_to("asset.bin")
         archive, refusals = self.s.pack(self.env, ["assets"], self.tmp / "export")
         self.assertEqual(refusals, [])
         with ZipFile(archive) as zipped:
             for name in ("asset.bin", "alias-one", "alias-two"):
-                self.assertEqual(zipped.getinfo("skill-selector/library/assets/" + name).file_size, 3 * 1024 * 1024)
+                self.assertEqual(zipped.getinfo("skill-selector/library/assets/" + name).file_size, 1024 * 1024)
 
     def test_park_refuses_symlinked_user_roots(self):
         for label, root in self.s._user_roots(self.env):

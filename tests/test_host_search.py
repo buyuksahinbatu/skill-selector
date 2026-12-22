@@ -30,13 +30,14 @@ class HostSearchTests(SelectorCase):
                 self.assertEqual((first["name"], first["source"], first["also"]), ("shared", source, also))
                 self.assertEqual(first["score"], best)
 
-    def test_project_copy_comes_first_for_every_host(self):
+    def test_installed_copy_comes_before_project_copy_for_every_host(self):
         write_skill(self.root, "shared", "quartz quartz quartz")
         write_skill(self.cwd / ".agents/skills", "shared", "quartz")
-        index = self.s.build_index(self.env)
+        index = self.s.with_project_skills(self.env, self.s.build_index(self.env))
         for host in ("claude", "codex", "antigravity"):
             with self.subTest(host=host):
-                self.assertEqual(self.s.search(index, "quartz", host=host)[0]["source"], "project")
+                first = self.s.search(index, "quartz", host=host)[0]
+                self.assertEqual((first["source"], first["also"]), ("claude-user", ["project"]))
 
     def test_host_family_order_then_priority_then_score(self):
         write_skill(self.home / ".agents/skills", "shared", "quartz quartz quartz")
